@@ -554,6 +554,55 @@ function repos(state, method, seg, body, login, query = new URLSearchParams()) {
     (r.deletedBranches ??= []).push(branch);
     return { data: undefined };
   }
+  // One run by id (collab verify --ci-run). A run may name headRepo, for a fork's code.
+  if (method === "GET" && rest[0] === "actions" && rest[1] === "runs" && rest.length === 3) {
+    const x = (r.runs ?? []).find((run) => String(run.id) === rest[2]);
+    if (!x) return httpFail(404, "Not Found");
+    return {
+      data: {
+        id: x.id, name: x.workflow, path: `.github/workflows/${x.workflow}`, head_sha: x.headSha, head_branch: x.headBranch,
+        event: x.event, status: x.status, conclusion: x.conclusion, run_attempt: x.attempt ?? 1, created_at: x.createdAt,
+        html_url: `https://github.com/${repo}/actions/runs/${x.id}`, head_repository: { full_name: x.headRepo ?? repo },
+      },
+    };
+  }
+  // A run's jobs (collab verify --ci-run, by an agent): x.jobs, or one test job that ended as the run did.
+  if (method === "GET" && rest[0] === "actions" && rest[1] === "runs" && rest[3] === "jobs" && rest.length === 4) {
+    const x = (r.runs ?? []).find((run) => String(run.id) === rest[2]);
+    if (!x) return httpFail(404, "Not Found");
+    const jobs = x.jobs ?? [{ name: "test", conclusion: x.conclusion }];
+    const per = Math.min(Number(query.get("per_page")) || 30, 100);
+    const page = Math.max(Number(query.get("page")) || 1, 1);
+    const slice = jobs.slice((page - 1) * per, page * per);
+    return { data: { total_count: jobs.length, jobs: slice.map((j, i) => ({ id: (page - 1) * per + i + 1, name: j.name, status: "completed", conclusion: j.conclusion })) } };
+  }
+  // compare/<base>...<head>: how head relates to base, from the bare repo.
+  if (method === "GET" && rest[0] === "compare" && rest.length === 2 && r.gitDir) {
+    const [base, head] = rest[1].split("...");
+    const known = (sha) => git(r.gitDir, ["cat-file", "-e", `${sha}^{commit}`]).status === 0;
+    if (!base || !head || !known(base) || !known(head)) return httpFail(404, "Not Found");
+    const ancestor = (a, b) => git(r.gitDir, ["merge-base", "--is-ancestor", a, b]).status === 0;
+    const status = base === head ? "identical" : ancestor(base, head) ? "ahead" : ancestor(head, base) ? "behind" : "diverged";
+    return { data: { status, base_commit: { sha: base }, commits: [], files: [] } };
+  }
+  // git/commits/<sha>: a commit and the tree it records, from the bare repo.
+  if (method === "GET" && rest[0] === "git" && rest[1] === "commits" && rest.length === 3 && r.gitDir) {
+    const tree = git(r.gitDir, ["rev-parse", "--verify", "--quiet", `${rest[2]}^{tree}`]);
+    if (tree.status !== 0) return httpFail(404, "Not Found");
+    return { data: { sha: rest[2], tree: { sha: tree.stdout.trim() } } };
+  }
+  // contents?ref=: the top folder's entries at a branch or commit, with their git object ids.
+  if (method === "GET" && rest[0] === "contents" && rest.length === 1 && r.gitDir) {
+    const ls = git(r.gitDir, ["ls-tree", query.get("ref") || r.defaultBranch || "main"]);
+    if (ls.status !== 0) return httpFail(404, "No commit found for the ref");
+    return {
+      data: ls.stdout.split("\n").filter(Boolean).map((line) => {
+        const [meta, name] = line.split("\t");
+        const [, type, sha] = meta.split(" ");
+        return { name, path: name, sha, type: type === "tree" ? "dir" : "file" };
+      }),
+    };
+  }
   // Actions ("verify": "ci"): a workflow_dispatch makes a run at the branch's tip; runs list by commit.
   if (rest[0] === "actions" && rest[1] === "workflows" && rest.length === 4) {
     const name = rest[2];
