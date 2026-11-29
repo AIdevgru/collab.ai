@@ -26,6 +26,12 @@ const DEFAULT_CONFIG = Object.freeze({
 // "verify": "ci" in .collab.json: CI runs a task's tests (collab verify starts the workflows in
 // ciWorkflows on its branch) instead of each agent running them on its own machine.
 export const ciMode = (ledger) => ledger?.config?.verify === "ci";
+// The workflows whose passing runs the agents may record as a verify: the owner's grant (config.agentRuns), cut to
+// the ciWorkflows the ledger has now.
+export function agentRunWorkflows(config) {
+  const granted = Array.isArray(config?.agentRuns) ? config.agentRuns : [];
+  return granted.filter((w) => (config.ciWorkflows ?? []).includes(w));
+}
 // The CI record for this commit of the task, or null: { sha, state: running|passed|failed, by,
 // at, runs[], summary, doneAt? }. A push moves the head, so an older record says nothing.
 export const ciAt = (t, sha = t?.headSha) => (sha && t?.ci?.sha === sha ? t.ci : null);
@@ -397,11 +403,35 @@ const H = {
 
   "task.verify"(L, ev) {
     const t = taskOf(L, ev);
-    if (t.owner !== ev.agent && t.reviewer !== ev.agent) refuse(ev, t, `only the owner (${t.owner ?? "none"}) or the reviewer (${t.reviewer ?? "none"}) can verify`);
+    // A CI run that already passed may stand as the verify (collab verify --ci-run): recorded by the owner from a
+    // terminal, or by the task's owner or reviewer. An agent's run must be of a workflow the owner granted the
+    // agents (collab tests local --workflows) that is still in ciWorkflows, with the tests local, and a run of this
+    // repo; the CLI also checks on GitHub that it tested exactly the head's files with the default branch's
+    // workflows, which the reducer can't see.
+    const fromRun = ev.data?.run != null;
+    if (!(fromRun && ev.agent === OWNER) && t.owner !== ev.agent && t.reviewer !== ev.agent) refuse(ev, t, `only the owner (${t.owner ?? "none"}) or the reviewer (${t.reviewer ?? "none"}) can verify`);
+    if (fromRun && ev.agent !== OWNER) {
+      if (ciMode(L)) refuse(ev, t, "this collab runs the tests on CI; collab verify starts them there");
+      const granted = agentRunWorkflows(L.config);
+      if (!granted.length) refuse(ev, t, "the owner hasn't named the CI workflows whose passing runs an agent may record (collab tests local --workflows)");
+      if (!granted.includes(ev.data.workflow)) refuse(ev, t, `data.workflow must be one of ${granted.join(", ")}`);
+      const prefix = `https://github.com/${String(L.pr?.repo ?? "").toLowerCase()}/actions/runs/`;
+      const runUrl = typeof ev.data.run === "string" ? ev.data.run : "";
+      if (!L.pr?.repo || !runUrl.toLowerCase().startsWith(prefix) || !/^\d{1,20}$/.test(runUrl.slice(prefix.length))) refuse(ev, t, "data.run must be the URL of a run of this repo's Actions");
+    }
     needStatus(ev, t, ...LIVE_STATUSES);
     const { sha, ok, summary } = ev.data;
     if (typeof sha !== "string" || !sha) refuse(ev, t, "data.sha is required");
     if (typeof ok !== "boolean") refuse(ev, t, "data.ok must be true or false");
+    if (fromRun) {
+      if (typeof ev.data.run !== "string" || !/^https:\/\/\S+$/.test(ev.data.run)) refuse(ev, t, "data.run must be the run's https URL");
+      if (typeof ev.data.runSha !== "string" || !/^[0-9a-f]{40}$/.test(ev.data.runSha)) refuse(ev, t, "data.runSha must be the full commit SHA the run tested");
+      if (ok !== true) refuse(ev, t, "only a passing run is recorded this way");
+      // The run stands for one pushed head; a later push needs its own run.
+      if (sha !== t.headSha) refuse(ev, t, `the run was checked against ${String(sha).slice(0, 7)}, but the pushed head is ${String(t.headSha).slice(0, 7)}`);
+      t.verify.push({ sha, by: ev.agent, ok, summary: summary == null ? "" : String(summary), at: ev.at, via: "run", run: ev.data.run, runSha: ev.data.runSha, ...(typeof ev.data.workflow === "string" ? { workflow: ev.data.workflow } : {}) });
+      return;
+    }
     // With the tests on CI, a run on a machine counts only for a task whose CI can't be trusted.
     if (ciMode(L) && !touchesWorkflows(t).length) refuse(ev, t, "this collab runs the tests on CI; collab verify starts them there");
     t.verify.push({ sha, by: ev.agent, ok, summary: summary == null ? "" : String(summary), at: ev.at });
@@ -634,8 +664,15 @@ const H = {
   // agent's machine) or "ci" (it starts ciWorkflows on the task's branch). What already ran stands.
   "config.verify"(L, ev) {
     if (ev.agent !== OWNER) refuse(ev, null, "only the owner can say where the tests run");
-    const { verify, ciWorkflows } = ev.data;
+    const { verify, ciWorkflows, agentRuns } = ev.data;
     if (verify !== "local" && verify !== "ci") refuse(ev, null, 'data.verify must be "local" or "ci"');
+    // agentRuns: the workflows whose passing runs a task's owner or reviewer may record as its verify. collab tests
+    // local --workflows sets it, --workflows none empties it, and a new list of ciWorkflows without it empties it.
+    // A run counts only for a workflow in both lists, so an older install that changes ciWorkflows can't widen it.
+    if (agentRuns !== undefined && (!Array.isArray(agentRuns) || agentRuns.length > 10 || !agentRuns.every((w) => typeof w === "string" && WORKFLOW_NAME.test(w)))) {
+      refuse(ev, null, 'data.agentRuns must list workflow file names, such as ["ci.yml"], or be []');
+    }
+    if (agentRuns?.length && verify !== "local") refuse(ev, null, "agents record CI runs only while the tests run on their machines");
     if (ciWorkflows !== undefined) {
       if (!Array.isArray(ciWorkflows) || !ciWorkflows.length || ciWorkflows.length > 10 || !ciWorkflows.every((w) => typeof w === "string" && WORKFLOW_NAME.test(w))) {
         refuse(ev, null, 'data.ciWorkflows must list workflow file names, such as ["ci.yml"]');
@@ -644,6 +681,12 @@ const H = {
     }
     if (verify === "ci" && !L.config.ciWorkflows?.length) refuse(ev, null, "running the tests on CI needs ciWorkflows, the workflow files that run them");
     L.config.verify = verify;
+    // A new list of workflows needs its own grant: the agents could otherwise count runs the owner never named for them.
+    if (agentRuns !== undefined) {
+      const missing = agentRuns.filter((w) => !(L.config.ciWorkflows ?? []).includes(w));
+      if (missing.length) refuse(ev, null, `agentRuns may name only ciWorkflows; ${missing.join(", ")} isn't one`);
+      L.config.agentRuns = [...new Set(agentRuns)];
+    } else if (ciWorkflows !== undefined && Array.isArray(L.config.agentRuns) && L.config.agentRuns.length) L.config.agentRuns = [];
     L.schema = Math.max(L.schema, schemaFor(L.config));
   },
 

@@ -223,6 +223,15 @@ export function ciWorkflowProblems(cwd, defaultBranch, workflows) {
   return out;
 }
 
+// The workflows in `workflows` that origin/<default> doesn't have in .github/workflows.
+export function missingWorkflows(cwd, defaultBranch, workflows) {
+  const ref = `origin/${defaultBranch}`;
+  return (workflows ?? []).filter((wf) => {
+    const text = showFile(cwd, ref, `.github/workflows/${wf}`);
+    return text === null || text === undefined;
+  });
+}
+
 // The workflow files on origin/<default> that collab can start (they have a workflow_dispatch
 // trigger), by file name: what `collab tests remote` offers when no workflow is named.
 export function dispatchableWorkflows(cwd, defaultBranch) {

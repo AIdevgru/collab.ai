@@ -1212,7 +1212,9 @@ function cloneTests(root) {
 function testsWhere(config) {
   if (config?.verify === "ci" && config.ciWorkflows?.length) return `on CI (remote): collab verify starts ${config.ciWorkflows.join(", ")} on each task's branch`;
   const cmd = config?.verifyCmd ? [].concat(config.verifyCmd).join(" ") : null;
-  return `on the agents' machines (local): collab verify runs ${cmd ? `\`${cmd}\`` : "the test command (none is set: add verifyCmd to .collab.json)"} in each task's worktree`;
+  const granted = L.agentRunWorkflows(config);
+  const runs = granted.length ? `, and a task's owner or reviewer may count a passing run of ${granted.join(", ")} as its verify (collab verify T --ci-run <run>)` : "";
+  return `on the agents' machines (local): collab verify runs ${cmd ? `\`${cmd}\`` : "the test command (none is set: add verifyCmd to .collab.json)"} in each task's worktree${runs}`;
 }
 
 function defaultBranchOf(ctx, collabs) {
@@ -1226,9 +1228,12 @@ function defaultBranchOf(ctx, collabs) {
 async function testsCmd(ctx) {
   const raw = ctx.pos[0] == null ? null : String(ctx.pos[0]).toLowerCase();
   const want = raw == null ? null : TESTS_WORD[raw];
-  if (raw != null && !want) throw new CollabError(EXIT.PRECONDITION, "usage: collab tests [local|remote] [--workflows ci.yml,…] [--pr N]");
-  const named = [...new Set(list(ctx.flags.workflows))];
-  if (named.length && want !== "ci") throw new CollabError(EXIT.PRECONDITION, "--workflows goes with collab tests remote");
+  if (raw != null && !want) throw new CollabError(EXIT.PRECONDITION, "usage: collab tests [local|remote] [--workflows ci.yml,…|none] [--pr N]");
+  const listed = [...new Set(list(ctx.flags.workflows))];
+  const none = listed.length === 1 && listed[0].toLowerCase() === "none";
+  if (none && want !== "local") throw new CollabError(EXIT.PRECONDITION, "--workflows none goes with collab tests local: it stops the agents counting CI runs as a task's verify");
+  const named = none ? [] : listed;
+  if (named.length && !want) throw new CollabError(EXIT.PRECONDITION, "--workflows goes with collab tests remote, or with collab tests local to name the CI workflows whose passing runs count as a verify (collab verify T --ci-run)");
   const bad = named.filter((w) => !WORKFLOW_NAME.test(w));
   if (bad.length) throw new CollabError(EXIT.PRECONDITION, `${bad.join(", ")}: name workflow files in .github/workflows, such as ci.yml`);
   // Setting it is the owner's call. A session started for one agent (collab invite, or a relayed
@@ -1289,14 +1294,34 @@ async function testsCmd(ctx) {
         throw new CollabError(EXIT.PRECONDITION, `${unvetted.join(", ")} ${one ? "doesn't" : "don't"} run on pull requests, and .collab.json on ${defaultBranch} doesn't list ${one ? "it" : "them"} as the tests, so collab won't start ${one ? "it" : "them"} on the agents' branches from an agent's session (${one ? "it" : "they"} would run the agents' code with ${one ? "its" : "their"} secrets). If ${one ? "it runs" : "they run"} the tests, run collab tests remote --workflows ${named.join(",")} in your own terminal.`);
       }
     }
+  } else if (named.length) {
+    // The tests stay on the agents' machines, and a task's owner or reviewer may record a passing run of
+    // these workflows as its verify (collab verify T --ci-run): the owner's grant, for the open collabs only.
+    // Which workflow's green counts is the owner's call: a quick check that always passes would let any
+    // task through. An agent could run this command itself, so it takes the owner's own terminal.
+    // (--workflows none, which takes the grant back, works from any session that may switch the tests.)
+    if (id.isAgentEnv(ctx.env)) {
+      throw new CollabError(EXIT.PRECONDITION, `letting the agents count CI runs as a task's verify is the owner's call: run, in your own terminal, collab tests local --workflows ${named.join(",")}${only != null ? ` --pr ${only}` : ""}`);
+    }
+    const missing = P.missingWorkflows(ctx.root, defaultBranch, named);
+    if (missing.length) throw new CollabError(EXIT.PRECONDITION, `${missing.join(", ")} ${missing.length > 1 ? "aren't" : "isn't"} in .github/workflows on ${defaultBranch}`);
+    workflows = named;
   }
 
   // Every collab has to take the change before any is written, and the clone's choice is written
   // last: a switch that stops half-way says where, and running it again finishes it.
-  const data = { verify: want, ...(workflows ? { ciWorkflows: workflows } : {}) };
-  const already = (c) => c.ledger.config.verify === want && (want !== "ci" || sameList(c.ledger.config.ciWorkflows, workflows));
+  // agentRuns, the workflows the agents may count: the named ones for local --workflows, none for --workflows
+  // none, and none for a switch to CI that ends a grant (so the inbox says so), else left as it is.
+  const grantOf = (c) => (Array.isArray(c.ledger.config.agentRuns) ? c.ledger.config.agentRuns : []);
+  const agentRunsFor = (c) => (want === "local" && named.length ? named : none ? [] : want === "ci" && grantOf(c).length ? [] : undefined);
+  const dataFor = (c) => {
+    const agentRuns = agentRunsFor(c);
+    return { verify: want, ...(workflows ? { ciWorkflows: workflows } : {}), ...(agentRuns !== undefined ? { agentRuns } : {}) };
+  };
+  const already = (c) => c.ledger.config.verify === want && (!workflows || sameList(c.ledger.config.ciWorkflows, workflows))
+    && (agentRunsFor(c) === undefined || sameList(grantOf(c), agentRunsFor(c)));
   for (const c of collabs.filter((x) => !already(x))) {
-    try { L.apply(c.ledger, { ...ev(ctx, "config.verify", null, data, "owner"), seq: c.ledger.seq + 1 }); } catch (e) {
+    try { L.apply(c.ledger, { ...ev(ctx, "config.verify", null, dataFor(c), "owner"), seq: c.ledger.seq + 1 }); } catch (e) {
       if (isCollabError(e)) throw new CollabError(e.code, `PR #${c.n}: ${e.message}; nothing was changed`);
       throw e;
     }
@@ -1314,7 +1339,7 @@ async function testsCmd(ctx) {
     ctx.rev = c.rev;
     try {
       auth(ctx, c.ledger.pr.ghLogin);
-      commit(ctx, () => [ev(ctx, "config.verify", null, data, "owner")]);
+      commit(ctx, () => [ev(ctx, "config.verify", null, dataFor(c), "owner")]);
     } catch (e) {
       if (!isCollabError(e)) throw e;
       const so = done.filter((x) => x.changed).map((x) => `#${x.pr}`);
@@ -1324,9 +1349,9 @@ async function testsCmd(ctx) {
     done.push({ pr: c.n, changed: true });
   }
   G.git(["config", "--local", "collab.tests", want], { cwd: ctx.root });
-  if (workflows) G.git(["config", "--local", "collab.ciWorkflows", workflows.join(",")], { cwd: ctx.root });
+  if (workflows && want === "ci") G.git(["config", "--local", "collab.ciWorkflows", workflows.join(",")], { cwd: ctx.root });
   if (!collabs.length) lines.push("No collab is open in this clone.");
-  lines.push(...othersLine, `New collabs here: ${testsWhere({ ...repoCfg, verify: want, ciWorkflows: workflows ?? repoCfg.ciWorkflows })} (kept in this clone's git config).`);
+  lines.push(...othersLine, `New collabs here: ${testsWhere({ ...repoCfg, verify: want, ciWorkflows: (want === "ci" ? workflows : null) ?? repoCfg.ciWorkflows })} (kept in this clone's git config${named.length && want === "local" || none ? "; which CI runs the agents may count is set for each collab" : ""}).`);
   ctx.say(lines.join("\n"), { tests: testsName(want), verify: want, ciWorkflows: workflows, collabs: done });
 }
 
@@ -1514,8 +1539,126 @@ function verifyAt(ctx, tid) {
   return { ok, sha, summary };
 }
 
+// The run id from "1234567890" or its Actions URL; a URL must be this repo's.
+function runIdOf(ctx, value) {
+  const text = String(value).trim();
+  if (/^\d{1,20}$/.test(text)) return text;
+  const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/(\d{1,20})(?:\/.*)?$/.exec(text);
+  if (!m) throw new CollabError(EXIT.PRECONDITION, `--ci-run takes a run id or its URL, https://github.com/${ctx.repo}/actions/runs/<id>; got "${text}"`);
+  if (m[1].toLowerCase() !== ctx.repo.toLowerCase()) throw new CollabError(EXIT.PRECONDITION, `that run belongs to ${m[1]}, not ${ctx.repo}`);
+  return m[2];
+}
+
+// collab verify T --ci-run <run>: a CI run that already passed counts as the task's verify. For a repo whose
+// CI collab can't start (it fails closed when dispatched on a branch, say), or where tasks are tested on
+// another PR. Every run must have passed, be this repo's own code, contain the task's pushed head, and use
+// the default branch's .github (else CI on a branch could have changed what it checks).
+// Who may record it:
+// - The owner, from a terminal. They may count a run that tested the head together with other work, and,
+//   with --allow-workflow-changes, a changed .github they have read.
+// - The task's owner or its reviewer (--agent, or the session's COLLAB_AGENT), under tighter rules, because
+//   GitHub is then the only witness: only for the workflows the owner granted with `collab tests local
+//   --workflows` (and that are still in ciWorkflows), only with the tests local, and only for a run that
+//   tested exactly the head's files with the default branch's workflows (see agentRunChecks).
+// The events whose runs test the commit GitHub reports (head_sha), with that commit's workflow files. A
+// pull_request run tests a merge commit that collab can't pin down (its PR and base can change after it
+// ran), so only the owner can count one.
+const AGENT_RUN_EVENTS = new Set(["push", "workflow_dispatch"]);
+
+const agentRunWorkflows = L.agentRunWorkflows;
+
+function verifyFromRun(ctx) {
+  const asAgent = Boolean(ctx.agent);
+  if (asAgent) requireAgent(ctx);
+  else if (id.isAgentEnv(ctx.env)) {
+    throw new CollabError(EXIT.PRECONDITION, "pass --agent <your id> to record a CI run as the task's owner or reviewer; without an agent id, this is the owner's command for their own terminal");
+  }
+  const tid = ctx.pos[0]?.toUpperCase();
+  const value = ctx.flags["ci-run"];
+  if (!tid || value === true || value === "") throw new CollabError(EXIT.PRECONDITION, "usage: collab verify T<n> --ci-run <run id or URL> [--allow-workflow-changes]");
+  const task = ctx.ledger.tasks[tid];
+  if (!task) throw new CollabError(EXIT.PRECONDITION, `there is no task ${tid}`);
+  const cfg = ctx.ledger.config;
+  const granted = agentRunWorkflows(cfg);
+  if (asAgent) {
+    if (task.owner !== ctx.agent && task.reviewer !== ctx.agent) {
+      throw new CollabError(EXIT.PRECONDITION, `only ${tid}'s owner (${task.owner ?? "none"}) or its reviewer (${task.reviewer ?? "none"}) can record its verify`);
+    }
+    if (ctx.flags["allow-workflow-changes"]) {
+      throw new CollabError(EXIT.PRECONDITION, "--allow-workflow-changes is the owner's: only they can count a run whose workflows a branch changed");
+    }
+    if (L.ciMode(ctx.ledger)) {
+      throw new CollabError(EXIT.PRECONDITION, `this collab runs the tests on CI: run collab verify ${tid}, which starts them on ${tid}'s branch and counts their result`);
+    }
+    if (!granted.length) {
+      throw new CollabError(EXIT.PRECONDITION, `the owner hasn't named the CI workflows whose passing runs count as a verify. Ask them to run, in their own terminal: collab tests local --workflows <file>.yml --pr ${ctx.n}`);
+    }
+  }
+  if (!task.headSha) throw new CollabError(EXIT.PRECONDITION, `nothing is pushed for ${tid} yet, so there is no head for a run to stand for`);
+  const head = task.headSha;
+  const allowed = asAgent ? granted : cfg.ciWorkflows ?? [];
+  const o = { auth: auth(ctx) };
+  const run = gh.workflowRun(ctx.repo, runIdOf(ctx, value), o);
+  const what = `run ${run.id}${run.workflow ? ` (${run.workflow})` : ""}`;
+  if (run.status !== "completed") throw new CollabError(EXIT.PRECONDITION, `${what} hasn't finished (${run.status ?? "unknown"}); record it once it has passed`);
+  if (run.conclusion !== "success") throw new CollabError(EXIT.PRECONDITION, `${what} didn't pass: it ended ${run.conclusion ?? "without a conclusion"}`);
+  if (run.headRepo && run.headRepo.toLowerCase() !== ctx.repo.toLowerCase()) throw new CollabError(EXIT.PRECONDITION, `${what} tested ${run.headRepo}'s code, not ${ctx.repo}'s`);
+  if (allowed.length && !allowed.includes(run.workflow)) {
+    throw new CollabError(EXIT.PRECONDITION, `${what} isn't one of this repo's CI workflows (${allowed.join(", ")}, ${asAgent ? "the ones the owner named for the agents" : "the ciWorkflows the owner named"})`);
+  }
+  if (typeof run.sha !== "string" || !/^[0-9a-f]{40}$/.test(run.sha)) throw new CollabError(EXIT.ENV, `GitHub didn't say which commit ${what} tested`);
+  if (!gh.commitContains(ctx.repo, run.sha, head, o)) {
+    throw new CollabError(EXIT.PRECONDITION, `${what} tested ${shortSha(run.sha)}, which doesn't contain ${tid}'s pushed head ${shortSha(head)}. Run CI on a commit that does, after ${tid}'s last push.`);
+  }
+  const jobs = asAgent ? agentRunChecks(ctx, { tid, head, run, what, o }) : null;
+  if (!ctx.flags["allow-workflow-changes"]) {
+    const base = gh.repoInfo(ctx.repo, o).defaultBranch;
+    if (gh.topEntrySha(ctx.repo, run.sha, ".github", o) !== gh.topEntrySha(ctx.repo, base, ".github", o)) {
+      throw new CollabError(EXIT.PRECONDITION, `${what} tested a commit whose .github differs from ${base}'s, so its workflows may not check what ${base}'s do. ${asAgent ? "Only the owner can count such a run, once they have read those changes." : "If you have read those changes, run this again with --allow-workflow-changes."}`);
+    }
+  }
+  // An agent's record names the run under the collab's own repo, which is what the ledger checks it against
+  // (GitHub's link moves to a new name after a rename).
+  const url = asAgent ? `https://github.com/${ctx.ledger.pr?.repo ?? ctx.repo}/actions/runs/${run.id}` : run.url ?? `https://github.com/${ctx.repo}/actions/runs/${run.id}`;
+  const summary = asAgent
+    ? `CI ${what} passed at ${shortSha(run.sha)}${run.sha === head ? "" : `, which has exactly ${shortSha(head)}'s files`} (${run.event}; ${jobs})`
+    : `CI ${what} passed at ${shortSha(run.sha)}${run.sha === head ? "" : `, which contains ${shortSha(head)}`}`;
+  const by = asAgent ? ctx.agent : L.OWNER;
+  commit(ctx, () => [ev(ctx, "task.verify", tid, { sha: head, ok: true, summary, run: url, runSha: run.sha, workflow: run.workflow }, by)]);
+  const t = ctx.ledger.tasks[tid];
+  const then = t.status === "approved" ? `${tid} can be merged once the rest of its checks allow it.`
+    : ["claimed", "changes_requested"].includes(t.status) ? `${t.owner === ctx.agent ? "You" : t.owner ?? "Its owner"} can now submit ${tid}.`
+      : `${tid} is in review; this verify counts toward merging it.`;
+  ctx.say(`Recorded a passing verify for ${tid} at ${shortSha(head)}: ${summary}. ${then}`, { task: tid, via: "run", ok: true, sha: head, run: url, runSha: run.sha, by });
+  updateDashboard(ctx);
+  return EXIT.OK;
+}
+
+// What an agent's run must show beyond the owner's checks, so that it tested exactly the task's head with the
+// default branch's workflows: an event whose tested commit GitHub reports, a commit with the head's tree, and
+// at least one job that passed. Throws on the first problem; returns the jobs, in words, for the summary. The
+// summary names skipped jobs, so the reviewer can see when a run skipped the tests that matter.
+function agentRunChecks(ctx, { tid, head, run, what, o }) {
+  if (!AGENT_RUN_EVENTS.has(run.event)) {
+    throw new CollabError(EXIT.PRECONDITION, `${what} ran for a ${run.event ?? "unknown"} event, which may not test the commit GitHub reports. An agent can count a push or workflow_dispatch run; ask the owner to count this one.`);
+  }
+  if (run.sha !== head) {
+    const tree = gh.commitTreeSha(ctx.repo, run.sha, o);
+    if (tree === null || tree !== gh.commitTreeSha(ctx.repo, head, o)) {
+      throw new CollabError(EXIT.PRECONDITION, `${what} tested ${shortSha(run.sha)}, whose files differ from ${tid}'s pushed head ${shortSha(head)}: it tested other work too. Run CI on a commit with exactly ${tid}'s files (its head, or a merge that adds nothing else), or ask the owner to count this run from their own terminal.`);
+    }
+  }
+  const jobs = gh.runJobs(ctx.repo, run.id, o);
+  const passed = jobs.filter((j) => j.conclusion === "success").length;
+  const skipped = jobs.filter((j) => j.conclusion === "skipped").map((j) => String(j.name ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "unnamed");
+  if (!passed) throw new CollabError(EXIT.PRECONDITION, `${what} passed without running a job (${jobs.length} ${jobs.length === 1 ? "job" : "jobs"}, ${skipped.length} skipped), so it tested nothing`);
+  const names = skipped.length ? `: ${skipped.slice(0, 3).join(", ")}${skipped.length > 3 ? ` and ${skipped.length - 3} more` : ""}` : "";
+  return `${passed} ${passed === 1 ? "job" : "jobs"} passed${skipped.length ? `, ${skipped.length} skipped${names}` : ""}`;
+}
+
 async function verify(ctx) {
   load(ctx);
+  if (ctx.flags["ci-run"] !== undefined) return verifyFromRun(ctx);
   requireAgent(ctx);
   const tid = ctx.pos[0]?.toUpperCase() ?? myTask(ctx, null, ["claimed", "changes_requested"]);
   const task = ctx.ledger.tasks[tid];
@@ -2345,9 +2488,15 @@ Work:      collab claim [T] [--steal] [--allow-overlap]  ·  push [T] [--message
            collab verify [T]  ·  submit [T]  ·  release [T]
            (when the tests run on CI, verify starts the ciWorkflows on the task's branch instead
            of running the tests here; a task that changes a workflow is still tested here)
+           collab verify T --ci-run <run id or URL>   once the owner has run collab tests local
+             --workflows, T's owner or reviewer may record a passing push or workflow_dispatch run
+             of those workflows as T's verify, when it tested exactly T's files (T's head, or a
+             merge that adds nothing) with the default branch's .github
 Tests:     collab tests                 where the tests run: on the agents' machines (local) or on CI (remote)
            collab tests local|remote [--workflows ci.yml,…] [--pr N]   the owner's switch, for the
-             collabs open in this clone and the ones started here later
+             collabs open in this clone and the ones started here later; local --workflows f.yml, from
+             your own terminal, keeps the tests here and lets the agents count passing runs of f.yml
+             (verify T --ci-run), for the open collabs only; local --workflows none stops that
            collab statusline [-- <command>]   "(tests local)" or "(tests remote)" for Claude Code's status
              line; a command after -- runs first, and the segment goes at the end of its line
 Review:    collab review-claim [T]  ·  diff T [--stat]  ·  review T --approve|--changes --body-file notes.md
@@ -2373,7 +2522,9 @@ Plan together (a GitHub issue that people and their agents revise until everyone
            collab prompt plan <issue> [--tool x]   startup prompt to paste into another agent
            Owner (own terminal): collab plan close|reopen <issue>  ·  collab plan remove <issue> <login>
            Comments from people in the session: "/collab agree r3 1a2b3c4d", "/collab withdraw", "/collab leave".
-Owner (your own terminal only): collab resume | decide T "<answer>" [--allow-protected] | waive-review T | stop | close [--purge]
+Owner (your own terminal only): collab resume | decide T "<answer>" [--allow-protected] | waive-review T | verify T --ci-run <run> [--allow-workflow-changes] | stop | close [--purge]
+           (the owner's verify --ci-run may also count a run that tested T with other work, or, once
+            read, a changed .github)
 PR comments from people with write access can only pause or cancel: "/collab pause", "/collab cancel T3".
 
 Every agent command takes --pr N --agent ID. Exit codes: 0 ok, 2 precondition/race lost, 3 contention,

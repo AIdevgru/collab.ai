@@ -76,11 +76,17 @@ export function inboxFor(ledger, me, events) {
       case "directive":
         urgent.push(item("owner", d.cmd === "cancel" ? `cancelled ${tid ?? "a task"} with a PR comment` : "paused the collab with a PR comment", { from: `@${oneLine(d.login, 40) || "someone"}` }));
         break;
-      case "config.verify":
+      case "config.verify": {
+        const wfs = (Array.isArray(d.ciWorkflows) ? d.ciWorkflows : []).map((w) => oneLine(w, 60)).join(", ");
         urgent.push(item("owner", d.verify === "ci"
-          ? `moved the tests to CI (${(Array.isArray(d.ciWorkflows) ? d.ciWorkflows : []).map((w) => oneLine(w, 60)).join(", ") || "the workflows set before"}): collab verify starts them on the task's branch now`
-          : "moved the tests to the agents' machines: collab verify runs them in the task's worktree now"));
+          ? `moved the tests to CI (${wfs || "the workflows set before"}): collab verify starts them on the task's branch now${Array.isArray(d.agentRuns) ? ", and the agents no longer count CI runs themselves" : ""}`
+          : Array.isArray(d.agentRuns) && d.agentRuns.length
+            ? `set the tests to run on the agents' machines, and a task's owner or reviewer may now record a passing run of ${d.agentRuns.map((w) => oneLine(w, 60)).join(", ")}, at exactly the task's files, as its verify (collab verify T --ci-run <run>)`
+            : Array.isArray(d.agentRuns)
+              ? "stopped the agents counting CI runs as a task's verify: the tests run on the agents' machines, and collab verify runs them in the task's worktree"
+              : "moved the tests to the agents' machines: collab verify runs them in the task's worktree now"));
         break;
+      }
       case "phase.set":
         urgent.push(item("owner", { active: "resumed the collab", paused: "paused the collab", closed: "closed the collab", planning: "reopened planning" }[d.phase] ?? `set the phase to ${oneLine(d.phase, 20)}`));
         break;

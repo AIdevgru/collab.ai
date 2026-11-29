@@ -319,6 +319,57 @@ export function workflowRuns(repo, workflow, sha, { auth } = {}) {
     .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0) || b.id - a.id);
 }
 
+// One workflow run by its id: { id, url, status, conclusion, event, sha, branch, workflow, attempt, headRepo }.
+// A pull_request run tests the PR's merge commit, not `sha`.
+// workflow is the file name in .github/workflows (GitHub reports its path, sometimes with "@<ref>" after it).
+export function workflowRun(repo, runId, { auth } = {}) {
+  if (!/^\d{1,20}$/.test(String(runId))) throw new CollabError(EXIT.PRECONDITION, `not a workflow run id: "${runId}"`);
+  const x = api("GET", `repos/${checkRepo(repo)}/actions/runs/${runId}`, { auth }) ?? {};
+  return {
+    id: Number(x.id), url: x.html_url ?? null, status: x.status ?? null, conclusion: x.conclusion ?? null,
+    event: x.event ?? null, sha: x.head_sha ?? null, branch: x.head_branch ?? null,
+    workflow: String(x.path ?? "").replace(/@.*$/, "").split("/").pop() || null,
+    attempt: Number(x.run_attempt) || 1, headRepo: x.head_repository?.full_name ?? null,
+  };
+}
+
+// The latest attempt's jobs of a run: [{ name, conclusion }] (success, skipped, failure, …), every page of them.
+export function runJobs(repo, runId, { auth } = {}) {
+  if (!/^\d{1,20}$/.test(String(runId))) throw new CollabError(EXIT.PRECONDITION, `not a workflow run id: "${runId}"`);
+  const jobs = [];
+  for (let page = 1; page <= 10; page++) {
+    const r = api("GET", `repos/${checkRepo(repo)}/actions/runs/${runId}/jobs`, { fields: { filter: "latest", per_page: 100, page }, auth });
+    const got = Array.isArray(r?.jobs) ? r.jobs : [];
+    jobs.push(...got.map((j) => ({ name: String(j?.name ?? ""), conclusion: j?.conclusion ?? null })));
+    if (got.length < 100 || jobs.length >= Number(r?.total_count ?? 0)) break;
+  }
+  return jobs;
+}
+
+
+// Whether commit `head` contains commit `base`: they are the same commit, or base is an ancestor of head.
+export function commitContains(repo, head, base, { auth } = {}) {
+  for (const sha of [head, base]) {
+    if (typeof sha !== "string" || !SHA_RE.test(sha)) throw new CollabError(EXIT.PRECONDITION, `not a commit SHA: "${sha}"`);
+  }
+  const r = api("GET", `repos/${checkRepo(repo)}/compare/${base}...${head}`, { fields: { per_page: 1 }, auth });
+  return r?.status === "identical" || r?.status === "ahead";
+}
+
+// The tree a commit records. Two commits with the same tree hold exactly the same files. null when GitHub doesn't say.
+export function commitTreeSha(repo, sha, { auth } = {}) {
+  if (typeof sha !== "string" || !SHA_RE.test(sha)) throw new CollabError(EXIT.PRECONDITION, `not a commit SHA: "${sha}"`);
+  const r = api("GET", `repos/${checkRepo(repo)}/git/commits/${sha}`, { auth });
+  return typeof r?.tree?.sha === "string" ? r.tree.sha : null;
+}
+
+// The git object id of `name`, an entry in the repo's top folder, at `ref`: a folder's tree or a file's blob.
+// Two commits with the same id for ".github" have the same workflows and actions. null when there is no entry.
+export function topEntrySha(repo, ref, name, { auth } = {}) {
+  const list = api("GET", `repos/${checkRepo(repo)}/contents`, { fields: { ref: String(ref) }, auth });
+  return (Array.isArray(list) ? list : []).find((e) => e?.name === name)?.sha ?? null;
+}
+
 export function createPr(repo, { base, head, title, body, draft = false }, { auth } = {}) {
   const r = api("POST", `repos/${checkRepo(repo)}/pulls`, { body: { base, head, title, body: body ?? "", draft: Boolean(draft) }, auth });
   return { number: r.number, url: r.html_url };

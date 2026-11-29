@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import { addMinutes } from "../../skills/collab/lib/clock.mjs";
 import { CollabError, EXIT } from "../../skills/collab/lib/errors.mjs";
 import {
-  PHASES, SCHEMA, STATUSES, VENDORS, apply, cancelledDeps, ciAt, ciMode, derive, isTerminal, newLedger, reviewTurn, taskIds, touchesWorkflows, unmetDeps, vendorOf, verified,
+  agentRunWorkflows, PHASES, SCHEMA, STATUSES, VENDORS, apply, cancelledDeps, ciAt, ciMode, derive, isTerminal, newLedger, reviewTurn, taskIds, touchesWorkflows, unmetDeps, vendorOf, verified,
 } from "../../skills/collab/lib/ledger.mjs";
 
 // ---------------------------------------------------------------- fixtures (time is pinned)
@@ -557,6 +557,66 @@ describe("release, lease, push, verify", () => {
     assert.deepEqual(L.tasks.T1.verify.at(-1), { sha: "sha1", by: CODEX, ok: false, summary: "1 failed", at: at(6) });
     refused(() => apply(state("reviewing"), verify(CLAUDE2, "T1", "sha1", true, 6)), EXIT.PRECONDITION, /only the owner/);
     refused(() => apply(state("claimed"), ev("task.verify", CLAUDE, "T1", { sha: "s", ok: "yes" })), EXIT.PRECONDITION, /true or false/);
+  });
+  describe("verify from a CI run (collab verify --ci-run)", () => {
+    const RUN = "https://github.com/o/r/actions/runs/7001";
+    const RUN_SHA = "a".repeat(40);
+    // The owner opted the agents in: collab tests local --workflows ci.yml.
+    const AGENT_RUNS = { ciWorkflows: ["ci.yml"], agentRuns: ["ci.yml"] };
+    const pushed = (config) => run(state("claimed", planned(DEFAULT_TASKS, config)), push(CLAUDE, "T1", "sha1", 2));
+    const fromRun = (data = {}, agent = "owner") => ev("task.verify", agent, "T1", { sha: "sha1", ok: true, summary: "CI run 7001 passed", run: RUN, runSha: RUN_SHA, workflow: "ci.yml", ...data }, 3);
+    test("counts as a passing verify at the head, so the task's owner can submit", () => {
+      const L = apply(pushed(), fromRun());
+      assert.deepEqual(L.tasks.T1.verify.at(-1), { sha: "sha1", by: "owner", ok: true, summary: "CI run 7001 passed", at: at(3), via: "run", run: RUN, runSha: RUN_SHA, workflow: "ci.yml" });
+      assert.equal(verified(L, L.tasks.T1), true);
+      assert.equal(apply(L, submit(CLAUDE, "T1", "sha1")).tasks.T1.status, "in_review");
+      // Without the agents' opt-in, with no workflow named, and from any https URL: the owner checked the run.
+      assert.equal(apply(pushed(), fromRun({ workflow: undefined, run: "https://ci.example/runs/1" })).tasks.T1.verify.at(-1).by, "owner");
+      // In CI mode too: this is a run the owner checked, not one collab started.
+      const ci = run(state("claimed", planned(DEFAULT_TASKS, { verify: "ci", ciWorkflows: ["ci.yml"] })), push(CLAUDE, "T1", "sha1", 2));
+      assert.equal(verified(apply(ci, fromRun()), apply(ci, fromRun()).tasks.T1), true);
+    });
+    test("stands for one pushed head: a later push needs a run of its own", () => {
+      refused(() => apply(pushed(), fromRun({ sha: "sha0" })), EXIT.PRECONDITION, /checked against sha0, but the pushed head is sha1/);
+      const L = run(pushed(), fromRun(), push(CLAUDE, "T1", "sha2", 4));
+      assert.equal(verified(L, L.tasks.T1), false);
+    });
+    test("once the owner opted the agents in, the task's owner may record one as itself, and so may its reviewer", () => {
+      const L = apply(pushed(AGENT_RUNS), fromRun({ summary: "CI run 7001 passed at aaaaaaa, which has exactly sha1's files" }, CLAUDE));
+      assert.deepEqual(L.tasks.T1.verify.at(-1), { sha: "sha1", by: CLAUDE, ok: true, summary: "CI run 7001 passed at aaaaaaa, which has exactly sha1's files", at: at(3), via: "run", run: RUN, runSha: RUN_SHA, workflow: "ci.yml" });
+      assert.equal(verified(L, L.tasks.T1), true);
+      // CODEX reviews T1 in this fixture.
+      const R = apply(state("reviewing", planned(DEFAULT_TASKS, AGENT_RUNS)), fromRun({}, CODEX));
+      assert.equal(R.tasks.T1.verify.at(-1).by, CODEX);
+    });
+    test("an agent's run is refused unless it is the task's owner or reviewer, opted in, for a named workflow, of this repo, with the tests local", () => {
+      refused(() => apply(pushed(AGENT_RUNS), fromRun({}, CODEX)), EXIT.PRECONDITION, /only the owner \(.+\) or the reviewer/);
+      refused(() => apply(pushed(), fromRun({}, CLAUDE)), EXIT.PRECONDITION, /the owner hasn't named the CI workflows whose passing runs an agent may record/);
+      refused(() => apply(pushed({ ciWorkflows: ["ci.yml"] }), fromRun({}, CLAUDE)), EXIT.PRECONDITION, /hasn't named/, "ciWorkflows alone (from .collab.json or remote mode) isn't the opt-in");
+      refused(() => apply(pushed(AGENT_RUNS), fromRun({ workflow: "lint.yml" }, CLAUDE)), EXIT.PRECONDITION, /data\.workflow must be one of ci\.yml/);
+      refused(() => apply(pushed(AGENT_RUNS), fromRun({ workflow: undefined }, CLAUDE)), EXIT.PRECONDITION, /data\.workflow must be one of/);
+      for (const url of ["https://github.com/x/y/actions/runs/7001", "https://github.com/o/r/actions/runs/7001/attempts/2", "https://evil.example/o/r/actions/runs/7001"]) {
+        refused(() => apply(pushed(AGENT_RUNS), fromRun({ run: url }, CLAUDE)), EXIT.PRECONDITION, /URL of a run of this repo's Actions/);
+      }
+      refused(() => apply(pushed({ ...AGENT_RUNS, verify: "ci" }), fromRun({}, CLAUDE)), EXIT.PRECONDITION, /runs the tests on CI/);
+    });
+    test("an agent's run counts only for a workflow the owner granted that is still in ciWorkflows, so an older install can't widen the grant", () => {
+      // An install that doesn't know agentRuns switched to lint.yml and back: the grant is still for ci.yml alone.
+      refused(() => apply(pushed({ ciWorkflows: ["lint.yml"], agentRuns: ["ci.yml"] }), fromRun({ workflow: "lint.yml" }, CLAUDE)), EXIT.PRECONDITION, /hasn't named/);
+      refused(() => apply(pushed({ ciWorkflows: ["ci.yml", "lint.yml"], agentRuns: ["ci.yml"] }), fromRun({ workflow: "lint.yml" }, CLAUDE)), EXIT.PRECONDITION, /data\.workflow must be one of ci\.yml$/);
+      assert.equal(apply(pushed({ ciWorkflows: ["ci.yml", "lint.yml"], agentRuns: ["ci.yml"] }), fromRun({}, CLAUDE)).tasks.T1.verify.at(-1).by, CLAUDE);
+      // A grant from an earlier version (true) counts for nothing.
+      refused(() => apply(pushed({ ciWorkflows: ["ci.yml"], agentRuns: true }), fromRun({}, CLAUDE)), EXIT.PRECONDITION, /hasn't named/);
+      assert.deepEqual(agentRunWorkflows({ ciWorkflows: ["ci.yml", "lint.yml"], agentRuns: ["lint.yml", "e2e.yml"] }), ["lint.yml"]);
+      assert.deepEqual(agentRunWorkflows({ agentRuns: ["ci.yml"] }), []);
+      assert.deepEqual(agentRunWorkflows(undefined), []);
+    });
+    test("only for a passing run, with the run's URL and full SHA", () => {
+      refused(() => apply(pushed(), fromRun({ ok: false })), EXIT.PRECONDITION, /only a passing run/);
+      refused(() => apply(pushed(), fromRun({ run: "javascript:alert(1)" })), EXIT.PRECONDITION, /https URL/);
+      refused(() => apply(pushed(), fromRun({ runSha: "abc123" })), EXIT.PRECONDITION, /full commit SHA/);
+      refused(() => apply(state("open"), fromRun()), EXIT.PRECONDITION);
+    });
   });
 });
 
@@ -1193,6 +1253,24 @@ describe("CI runs the tests (\"verify\": \"ci\")", () => {
     const L = run(pushedCi(), started(), submit(CLAUDE, "T1", "sha1"), rclaim(CODEX, "T1", 5), verdict(CODEX, "T1", "approve", "sha1", 6));
     assert.equal(L.tasks.T1.status, "approved");
     assert.equal(apply(L, result("passed", CLAUDE, "sha1", 7)).tasks.T1.ci.state, "passed");
+  });
+  test("agentRuns: the owner grants the agents workflows with the tests local, takes them back, and a new list of workflows ends it", () => {
+    const L = planned();
+    const opted = apply(L, ev("config.verify", "owner", null, { verify: "local", ciWorkflows: ["ci.yml"], agentRuns: ["ci.yml", "ci.yml"] }));
+    assert.deepEqual([opted.config.verify, opted.config.ciWorkflows, opted.config.agentRuns, opted.schema], ["local", ["ci.yml"], ["ci.yml"], 1]);
+    assert.deepEqual(apply(opted, ev("config.verify", "owner", null, { verify: "local" }, 2)).config.agentRuns, ["ci.yml"], "plain local leaves it");
+    assert.deepEqual(apply(opted, ev("config.verify", "owner", null, { verify: "local", agentRuns: [] }, 2)).config.agentRuns, []);
+    const remote = apply(opted, ev("config.verify", "owner", null, { verify: "ci", ciWorkflows: ["lint.yml"] }, 2));
+    assert.deepEqual(remote.config.agentRuns, [], "the grant was for ci.yml, not lint.yml");
+    assert.deepEqual(apply(remote, ev("config.verify", "owner", null, { verify: "local" }, 3)).config.agentRuns, []);
+    assert.deepEqual(apply(opted, ev("config.verify", "owner", null, { verify: "ci", ciWorkflows: ["ci.yml"], agentRuns: [] }, 2)).config.agentRuns, [], "a switch to CI may say it ends the grant");
+    refused(() => apply(L, ev("config.verify", "owner", null, { verify: "ci", ciWorkflows: ["ci.yml"], agentRuns: ["ci.yml"] })), EXIT.PRECONDITION, /only while the tests run on their machines/);
+    refused(() => apply(L, ev("config.verify", "owner", null, { verify: "local", agentRuns: ["ci.yml"] })), EXIT.PRECONDITION, /agentRuns may name only ciWorkflows; ci\.yml isn't one/);
+    refused(() => apply(L, ev("config.verify", "owner", null, { verify: "local", ciWorkflows: ["ci.yml"], agentRuns: ["lint.yml"] })), EXIT.PRECONDITION, /lint\.yml isn't one/);
+    for (const bad of [true, "ci.yml", ["../ci.yml"], [1]]) {
+      refused(() => apply(L, ev("config.verify", "owner", null, { verify: "local", ciWorkflows: ["ci.yml"], agentRuns: bad })), EXIT.PRECONDITION, /must list workflow file names/);
+    }
+    refused(() => apply(L, ev("config.verify", CLAUDE, null, { verify: "local", ciWorkflows: ["ci.yml"], agentRuns: ["ci.yml"] })), EXIT.PRECONDITION, /only the owner/);
   });
   test("only the owner moves the tests, to CI only with workflows, also while planning or paused", () => {
     const L = planned();
