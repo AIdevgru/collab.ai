@@ -1,10 +1,6 @@
 // Tiny argv parser: `cmd pos... --flag value --bool`. No dependencies.
 
-const BOOLEANS = new Set([
-  "json", "dry-run", "steal", "allow-overlap", "owner", "approve", "changes", "print", "write",
-  "help", "offline", "no-dashboard", "force", "once", "purge", "stat", "allow-protected",
-  "peek", "all", "withdraw", "raw", "allow-workflow-changes",
-]);
+const BOOLEANS = new Set(["help", "version", "take", "fyi", "again", "ask", "drop"]);
 
 export function parseArgs(argv) {
   const out = { cmd: null, pos: [], flags: {} };
@@ -16,10 +12,13 @@ export function parseArgs(argv) {
       const key = (eq > 0 ? a.slice(2, eq) : a.slice(2));
       if (eq > 0) out.flags[key] = a.slice(eq + 1);
       else if (BOOLEANS.has(key)) out.flags[key] = true;
-      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) out.flags[key] = argv[++i];
+      // The text of a message may start with anything, "--" too.
+      else if (i + 1 < argv.length && (key === "body" || key === "subject" || !argv[i + 1].startsWith("--"))) out.flags[key] = argv[++i];
       else out.flags[key] = true;
     } else if (a === "-h") {
       out.flags.help = true;
+    } else if (a === "-n") {
+      out.flags.n = argv[++i];
     } else if (out.cmd === null) {
       out.cmd = a;
     } else {

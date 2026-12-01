@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 // Installs the collab skill for every agent vendor on this machine.
 //
-//   node scripts/install.mjs [--home DIR] [--copy] [--dry-run] [--json] [--uninstall]
+//   node scripts/install.mjs [--home DIR] [--copy] [--no-hooks] [--dry-run] [--json] [--uninstall]
 //
-//   (default)    link <repo>/skills/collab into ~/.claude/skills/collab, ~/.codex/skills/collab (only if
-//                ~/.codex exists) and ~/.collab/skill (a junction on Windows, a symlink elsewhere)
+//   (default)    link <repo>/skills/collab into ~/.claude/skills/collab, ~/.codex/skills/collab and
+//                ~/.gemini/skills/collab (only if ~/.codex or ~/.gemini exists) and ~/.collab/skill (a
+//                junction on Windows, a symlink elsewhere); add the /collab command for Gemini CLI and
+//                opencode, and the between-turns hook of every tool found (hookinstall.mjs)
+//   --no-hooks   leave the tools' settings alone; join installs the hook of the tool that joins
 //   --copy       copy instead of linking, for tools that do not follow links
 //   --home DIR   use DIR as the home directory (tests); default os.homedir()
 //   --dry-run    print the planned actions, change nothing
 //   --json       print { ok, actions } as JSON
-//   --uninstall  remove exactly what ~/.collab/install.json lists; runs/, agents/ and archive/ stay
+//   --uninstall  remove exactly what ~/.collab/install.json lists; the records of participants stay
 //
 // It also writes the launcher ~/.collab/bin/collab.mjs (the one fixed CLI path), the collab and
 // collab.cmd shims, and the manifest ~/.collab/install.json. It never changes PATH or a shell profile.
@@ -18,6 +21,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, r
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { AFTER, HOOK_TOOLS, hooksStatus, installHooks, places, uninstallHooks } from "../skills/collab/lib/hookinstall.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 export const REPO = path.resolve(path.dirname(SCRIPT), "..");
@@ -30,6 +34,34 @@ await import(new URL("../skill/bin/collab.mjs", import.meta.url));
 `;
 const SH_SHIM = `#!/bin/sh\nexec node "$HOME/.collab/bin/collab.mjs" "$@"\n`;
 const CMD_SHIM = `@node "%USERPROFILE%\\.collab\\bin\\collab.mjs" %*\r\n`;
+
+// The /collab command of the tools that don't make one out of a skill.
+const COMMAND_MARK = "collab command, written by collab's scripts/install.mjs";
+const GEMINI_COMMAND = `# ${COMMAND_MARK}
+description = "Join this repo's collab: an inbox for every agent that works on it"
+prompt = """
+Use the collab skill (if you don't have it, read ~/.collab/skill/SKILL.md) and do what it says for these arguments: {{args}}
+"""
+`;
+const OPENCODE_COMMAND = `---
+description: "Join this repo's collab: an inbox for every agent that works on it"
+---
+<!-- ${COMMAND_MARK} -->
+Use the collab skill (if you don't have it, read ~/.collab/skill/SKILL.md) and do what it says for these arguments: $ARGUMENTS
+`;
+
+// Hook entries name the launcher of the home they are installed in. With another home (tests), this
+// machine's own settings variables don't apply either.
+function inHome(home, fn) {
+  const before = process.env.COLLAB_HOME;
+  process.env.COLLAB_HOME = path.join(home, ".collab");
+  try {
+    return fn({ home, env: home === path.resolve(homedir()) ? process.env : { PATH: process.env.PATH } });
+  } finally {
+    if (before === undefined) delete process.env.COLLAB_HOME;
+    else process.env.COLLAB_HOME = before;
+  }
+}
 
 class InstallError extends Error {
   constructor(message, code = 1) {
@@ -55,13 +87,7 @@ const real = (p) => {
     return path.resolve(p);
   }
 };
-const sameDir = (a, b) => real(a).toLowerCase() === real(b).toLowerCase() || real(a) === real(b);
-
-// A link that should point at src but does not: broken, or pointing anywhere else.
-export function staleLink(dest, src) {
-  const cur = linkTarget(dest);
-  return cur !== null && !sameDir(cur, src);
-}
+const sameDir = (a, b) => (process.platform === "win32" || process.platform === "darwin" ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b));
 
 const lstatOrNull = (p) => {
   try {
@@ -120,7 +146,7 @@ function pathHint(binDir) {
     : `${binDir} is not on PATH. To run plain "collab", add this to your shell profile: export PATH="${binDir}:$PATH". Agents use node "$HOME/.collab/bin/collab.mjs" and need no PATH.`;
 }
 
-export function install({ home = homedir(), copy = false, dryRun = false } = {}) {
+export function install({ home = homedir(), copy = false, dryRun = false, hooks = true } = {}) {
   home = path.resolve(home);
   if (!existsSync(path.join(SKILL, "SKILL.md"))) throw new InstallError(`skill folder missing: ${SKILL}`, 5);
   const actions = [];
@@ -140,6 +166,7 @@ export function install({ home = homedir(), copy = false, dryRun = false } = {})
   const targets = [path.join(home, ".claude", "skills", "collab")];
   if (existsSync(path.join(home, ".codex"))) targets.push(path.join(home, ".codex", "skills", "collab"));
   else notes.push("Codex not found (no ~/.codex); skipped");
+  if (existsSync(path.join(home, ".gemini"))) targets.push(path.join(home, ".gemini", "skills", "collab"));
   targets.push(path.join(collabDir, "skill"));
 
   const links = [];
@@ -190,13 +217,42 @@ export function install({ home = homedir(), copy = false, dryRun = false } = {})
     writeFileSync(cmd, CMD_SHIM);
   });
 
+  const files = [launcher, sh, cmd];
+  const opencode = inHome(home, (o) => places(o).opencode.dir);
+  for (const [dir, file, text] of [
+    [path.join(home, ".gemini"), path.join(home, ".gemini", "commands", "collab.toml"), GEMINI_COMMAND],
+    [opencode, path.join(opencode, "commands", "collab.md"), OPENCODE_COMMAND],
+  ]) {
+    if (!existsSync(dir)) continue;
+    if (existsSync(file) && !readFileSync(file, "utf8").includes(COMMAND_MARK)) {
+      notes.push(`left ${file} alone: it is a command of your own`);
+      continue;
+    }
+    files.push(file);
+    act(`write command ${file}`, () => {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, text);
+    });
+  }
+
+  if (hooks) {
+    for (const tool of HOOK_TOOLS) {
+      const r = inHome(home, (o) => (dryRun ? hooksStatus : installHooks)(tool, o));
+      if (r.status === "present") actions.push(`already there: ${tool}'s between-turns hook`);
+      else if (r.status === "installed" || r.status === "missing") {
+        actions.push(`${pre}add ${tool}'s between-turns hook to ${r.file}`);
+        notes.push(AFTER[tool]);
+      } else if (r.status === "unreadable") notes.push(`left ${r.file} alone (${r.why}). To see what to add to it: node "${launcher.replaceAll("\\", "/")}" hooks install ${tool}`);
+    }
+  }
+
   const manifest = {
     version: version(),
     repo: REPO,
     mode: copy ? "copy" : "link",
     installedAt: new Date().toISOString(),
     links,
-    files: [launcher, sh, cmd],
+    files,
     backups,
   };
   act(`write manifest ${manifestPath(home)}`, () => writeFileSync(manifestPath(home), JSON.stringify(manifest, null, 2) + "\n"));
@@ -222,6 +278,12 @@ export function uninstall({ home = homedir(), dryRun = false } = {}) {
   }
   // The manifest is data: only act on paths inside this home.
   const safe = (p) => typeof p === "string" && path.isAbsolute(p) && inside(p, home);
+
+  for (const tool of HOOK_TOOLS) {
+    const r = inHome(home, (o) => uninstallHooks(tool, { ...o, dryRun }));
+    if (r.status === "removed") actions.push(`${pre}take ${tool}'s between-turns hook out of ${r.file}`);
+    else if (r.status === "unreadable") notes.push(`left ${r.file} alone (${r.why}); take collab's hooks out of it by hand`);
+  }
 
   for (const l of m.links ?? []) {
     if (!safe(l.dest)) {
@@ -249,13 +311,14 @@ export function uninstall({ home = homedir(), dryRun = false } = {}) {
 }
 
 export function parseArgs(argv) {
-  const o = { home: homedir(), copy: false, dryRun: false, json: false, uninstall: false };
+  const o = { home: homedir(), copy: false, dryRun: false, hooks: true, json: false, uninstall: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--home") {
       o.home = argv[++i];
       if (!o.home) throw new InstallError("--home needs a directory");
     } else if (a === "--copy") o.copy = true;
+    else if (a === "--no-hooks") o.hooks = false;
     else if (a === "--dry-run") o.dryRun = true;
     else if (a === "--json") o.json = true;
     else if (a === "--uninstall") o.uninstall = true;

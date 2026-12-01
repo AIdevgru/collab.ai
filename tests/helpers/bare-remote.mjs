@@ -2,7 +2,7 @@
 // The first clone seeds main (README.md) and feat/x (one more commit adding src/x.txt).
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,23 @@ export function sh(args, cwd) {
   });
   if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed (${r.status}): ${r.stderr || r.error?.message}`);
   return r.stdout.trim();
+}
+
+// Waits for a stand-in for git's remote side that writes its pid to pidFile, ends it, and waits until
+// it is gone. One that starts late on a slow machine outlives the git command that began it, and on
+// Windows the folder it runs in can't be removed while it does.
+export async function reap(pidFile, { waitMs = 10_000 } = {}) {
+  const end = Date.now() + waitMs;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const pid = () => { try { return Number(readFileSync(pidFile, "utf8")) || 0; } catch { return 0; } };
+  while (!pid() && Date.now() < end) await sleep(50);
+  const p = pid();
+  if (!p) return;
+  const runs = () => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+  try { process.kill(p); } catch {
+    // gone already
+  }
+  while (runs() && Date.now() < end) await sleep(50);
 }
 
 export function makeRepo() {
