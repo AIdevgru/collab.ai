@@ -1,304 +1,416 @@
-// The ledger lives in one file, ledger.json, on the custom ref refs/collab/<kind>-<n>: kind "pr"
-// (a PR collab) or "plan" (a plan session on an issue). Each write is a commit whose parent is the
-// previous ledger, pushed with --force-with-lease, so the server's ref lock makes it a
-// compare-and-swap. A write may put extra files (blobs the caller wrote) next to ledger.json.
+// The inbox lives on one ref of the repo's remote, refs/collab/inbox. Its tree is what is true now,
+// its history is the archive. A write is a commit on the tip, built in a temporary index (the
+// working tree, HEAD and the real index are never touched) and pushed with a lease on that tip: a
+// compare-and-swap. Whoever loses the race reads the new tip and applies the change again.
+//
+// Nothing here trusts local state. The mirror ref only spares a fetch from sending the whole
+// history again, and the tip cache (machine.mjs) only spares a look at the remote: the push has the
+// last word. So agents that share a clone, or a machine, can't get in each other's way.
 
+import { randomBytes } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { iso } from "./clock.mjs";
 import { CollabError, EXIT } from "./errors.mjs";
-import { git } from "./git.mjs";
+import { NETWORK_MS, git, locate, normText, parseGithubUrl } from "./git.mjs";
+import { clearPushBackoff, pause, pollLock, readTip, repoKey, withLock, writeLock, writePushBackoff, writeTip } from "./machine.mjs";
 
-export const KINDS = Object.freeze(["pr", "plan"]);
-export const refFor = (n, kind = "pr") => `refs/collab/${kind}-${n}`;
-export const cacheRefFor = (agent, n, kind = "pr") => `refs/collab-cache/${agent ?? "anon"}/${kind}-${n}`;
-
-const EMAIL = "collab@users.noreply.github.com";
+export const REF = "refs/collab/inbox";
+export const MIRROR = "refs/collab-cache/inbox";
+// The layout this version reads and writes. A newer one is left alone.
+export const FORMAT = 1;
+// Not an address under users.noreply.github.com: GitHub would show some stranger as the author.
+const EMAIL = "collab@noreply.invalid";
 const NETWORK_RETRIES = 3;
-const TRAILER = "Collab-Event: ";
-const LEDGER = "ledger.json";
-const FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const ERROR_MS = 30_000; // after a look that failed, the next one waits this long
+const MAX_BLOB = 256 * 1024;
 const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// What the inbox reads from the tree; anything else on the ref is left alone.
+const OURS = /^(?:agents\/[^/]+\.json|inbox\/[^/]+\/(?:new|open)\/\d+\.md|next|format|README\.md)$/;
 
-const sleepCell = new Int32Array(new SharedArrayBuffer(4));
-const sleep = (ms) => Atomics.wait(sleepCell, 0, 0, ms);
-// 50-400 ms times the try number, so racers spread out more each time they collide.
-const backoff = (tries) => sleep(Math.round((50 + Math.random() * 350) * Math.min(tries, 6)));
-
-const NETWORK_RE = /Could not resolve host|unable to access|Connection/i;
-const isNetwork = (r) => NETWORK_RE.test(r.stderr) || (r.code === 128 && !r.stdout.trim());
-
-function networkError(message, r) {
-  return new CollabError(EXIT.ENV, message, { stderr: r.stderr.trim(), code: r.code, network: isNetwork(r) });
+// The token of the account this clone is pinned to (git config collab.login), or null: then git
+// uses its own credentials. GH_TOKEN and GITHUB_TOKEN would override --user, so they are dropped.
+function pinnedToken(login) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(login ?? "")) return null;
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^(GH|GITHUB)_TOKEN$/i.test(k)) delete env[k];
+  const r = spawnSync("gh", ["auth", "token", "--user", login], { env, encoding: "utf8", shell: false, windowsHide: true, timeout: 15_000 });
+  return r.status === 0 ? r.stdout.trim() || null : null;
 }
 
-function checkKind(kind) {
-  if (!KINDS.includes(kind)) throw new CollabError(EXIT.BUG, `unknown ledger kind "${kind}" (expected ${KINDS.join(" or ")})`);
-  return kind;
-}
-
-// "PR 42" or "plan 57", for messages.
-const what = (n, kind) => `${kind === "plan" ? "plan" : "PR"} ${n}`;
-
-// The agent id becomes part of a ref name, so keep it to safe characters.
-function checkAgent(agent) {
-  const ok = (id) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) && !/\.\.|\.lock$|\.$/.test(id);
-  if (agent != null && !ok(String(agent))) {
-    throw new CollabError(EXIT.PRECONDITION, `"${agent}" can't be an agent id: use letters, digits, '.', '_' and '-'`);
+// The clone at cwd. Every later git call runs in its git directory, so a listener goes on working
+// when the worktree it was started in is removed.
+export function open(cwd) {
+  const { common, top } = locate(cwd);
+  const r = git(["config", "-z", "--get-regexp", "^(collab\\.(remote|login)|user\\.name|core\\.sshcommand|remote\\..*\\.(url|pushurl))$"], { cwd: common, allowFail: true });
+  // Of a setting given twice git uses the last (the clone's, not the user's); of a remote's URLs it
+  // reads from the first.
+  const cfg = {};
+  for (const rec of r.stdout.split("\0").filter(Boolean)) {
+    const nl = rec.indexOf("\n");
+    const key = rec.slice(0, nl);
+    if (nl > 0 && !(key.startsWith("remote.") && key in cfg)) cfg[key] = rec.slice(nl + 1);
   }
+  const remote = cfg["collab.remote"] ?? "origin";
+  if (remote.startsWith("-")) throw new CollabError(EXIT.ENV, `invalid collab.remote "${remote}"`);
+  const url = cfg[`remote.${remote}.url`];
+  if (!url) throw new CollabError(EXIT.ENV, `this clone has no remote called "${remote}". collab keeps the inbox on it; to use another remote: git config collab.remote <name>`);
+  const ctx = { common, top, remote, url, key: repoKey(url), repo: parseGithubUrl(url), pushTo: cfg[`remote.${remote}.pushurl`] ? url : remote, login: cfg["collab.login"] ?? "", userName: cfg["user.name"] ?? "" };
+  // A background listener has nobody to ask: ssh must fail rather than wait for a passphrase.
+  ctx.env = process.env.GIT_SSH_COMMAND || process.env.GIT_SSH || cfg["core.sshcommand"] ? {} : { GIT_SSH_COMMAND: "ssh -o BatchMode=yes" };
+  let token;
+  ctx.forgetToken = () => { token = undefined; };
+  Object.defineProperty(ctx, "token", { get: () => (token === undefined ? (token = pinnedToken(ctx.login)) : token) });
+  return ctx;
 }
 
-function checkedCacheRef(agent, n, kind) {
-  checkAgent(agent);
-  return cacheRefFor(agent, n, kind);
+const run = (ctx, args, opts = {}) => git(args, { cwd: ctx.common, ...opts });
+
+function net(ctx, args, { timeout = NETWORK_MS, ...opts } = {}) {
+  const r = git(args, { cwd: ctx.common, token: ctx.token, timeout, allowFail: true, env: ctx.env, ...opts });
+  if (r.code !== 0) ctx.forgetToken(); // it may have been replaced: ask gh again next time
+  return r;
 }
 
-// One git process for the commit id and the blob (each spawn costs ~70 ms on Windows).
-// The blob comes last, so its byte size isn't needed to cut it out of the utf8 text.
-function readCache(cwd, cacheRef) {
-  const input = `info ${cacheRef}^{commit}\ncontents ${cacheRef}:${LEDGER}\n`;
-  const outText = git(["cat-file", "--batch-command"], { cwd, input }).stdout;
-  const nl1 = outText.indexOf("\n");
-  const [rev, type] = outText.slice(0, nl1).split(" ");
-  if (type !== "commit") return null;
-  const nl2 = outText.indexOf("\n", nl1 + 1);
-  const [, blobType] = outText.slice(nl1 + 1, nl2).split(" ");
-  if (blobType !== "blob") throw new CollabError(EXIT.ENV, `${rev} has no ${LEDGER}`, { rev });
-  const text = outText.slice(nl2 + 1, -1);
-  try {
-    return { ledger: JSON.parse(text), rev };
-  } catch (e) {
-    throw new CollabError(EXIT.ENV, `${LEDGER} at ${rev} is not valid JSON: ${e.message}`, { rev });
+const NETWORK_RE = /could not resolve|unable to access|connection|timed? ?out|took longer|early EOF|remote end hung up|RPC failed|reset by peer|temporarily unavailable|internal server error/i;
+const isNetwork = (r) => r.timedOut || NETWORK_RE.test(r.stderr);
+
+function remoteError(ctx, what, r) {
+  const lines = r.stderr.trim().split(/\r?\n/);
+  const line = lines.find((l) => /fatal|error|rejected|denied|remote:/i.test(l)) ?? lines[0] ?? "";
+  return new CollabError(EXIT.ENV, `could not ${what} the inbox on ${ctx.repo ?? ctx.remote}: ${line || `git exit ${r.code}`}`, { stderr: r.stderr.trim(), code: r.code, network: isNetwork(r) });
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// The commit refs/heads/<branch> points at on the remote, or null when the branch isn't there.
+export function branchHead(ctx, branch, { timeout } = {}) {
+  const ref = `refs/heads/${branch}`;
+  const r = net(ctx, ["ls-remote", "--", ctx.remote, ref], { timeout });
+  if (r.code !== 0) throw remoteError(ctx, "read", r);
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const [oid, name] = line.split("\t");
+    if (name === ref && OID_RE.test(oid)) return oid;
   }
+  return null;
 }
 
-// Fetches the ledger into this agent's cache ref. Null when there is no ledger yet.
-export function read({ cwd, pr, agent, auth, kind = "pr" }) {
-  checkKind(kind);
-  const ref = refFor(pr, kind);
-  const cacheRef = checkedCacheRef(agent, pr, kind);
-  const r = git(["fetch", "--no-tags", "--no-write-fetch-head", "origin", `+${ref}:${cacheRef}`], {
-    cwd,
-    auth,
-    allowFail: true,
-  });
-  if (r.code !== 0) {
-    if (/couldn't find remote ref/i.test(r.stderr)) {
-      // The remote ledger is gone (or never existed): drop any stale cached copy.
-      git(["update-ref", "-d", cacheRef], { cwd, allowFail: true });
-      return null;
-    }
-    throw networkError(`could not fetch the ledger for ${what(pr, kind)}`, r);
+// The commit refs/collab/inbox points at on the remote, or null when there is none yet.
+export function tip(ctx, { timeout } = {}) {
+  const since = Date.now();
+  const r = net(ctx, ["ls-remote", "--", ctx.remote, REF], { timeout });
+  if (r.code !== 0) throw remoteError(ctx, "read", r);
+  let sha = null;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const [oid, ref] = line.split("\t");
+    if (ref === REF && OID_RE.test(oid)) sha = oid;
   }
-  return readCache(cwd, cacheRef);
+  if (Date.now() >= since) writeTip(ctx.key, { tip: sha }, since);
+  return sha;
 }
 
-function subject(events, agent) {
-  const e = events[0];
-  const summary =
-    typeof e?.data?.summary === "string" && e.data.summary.trim()
-      ? e.data.summary
-      : e
-        ? [e.agent ?? agent, e.type, e.task].filter(Boolean).join(" ")
-        : `${agent} update`;
-  return `collab: ${summary.replace(/\s+/g, " ").trim()}`;
-}
-
-export function commitMessage(events, agent) {
-  const trailers = events.map((e) => TRAILER + JSON.stringify(e));
-  return trailers.length ? `${subject(events, agent)}\n\n${trailers.join("\n")}\n` : `${subject(events, agent)}\n`;
-}
-
-// The extra tree lines for `files` ({ name: blobOid }), sorted by name. A bad name or id is a bug:
-// the CLI picks every name.
-function fileLines(files) {
-  if (files == null) return [];
-  if (typeof files !== "object" || Array.isArray(files)) throw new CollabError(EXIT.BUG, "store files must be an object of { name: blobOid }");
-  const lines = [];
-  for (const name of Object.keys(files).sort()) {
-    const oid = files[name];
-    if (!FILE_RE.test(name) || name === LEDGER) {
-      throw new CollabError(EXIT.BUG, `"${name}" can't be a ledger file name: use letters, digits, '.', '_' and '-', and not ${LEDGER}`);
-    }
-    if (typeof oid !== "string" || !OID_RE.test(oid)) throw new CollabError(EXIT.BUG, `the ledger file ${name} needs a blob id, got "${oid}"`);
-    lines.push(`100644 blob ${oid}\t${name}\n`);
-  }
-  return lines;
-}
-
-function makeCommit(cwd, ledger, events, rev, agent, files) {
-  const extra = fileLines(files);
-  const blob = git(["hash-object", "-w", "--stdin"], { cwd, input: `${JSON.stringify(ledger, null, 2)}\n` }).stdout.trim();
-  // mktree checks each blob exists, so a file the caller never wrote fails here, before the push.
-  const tree = git(["mktree"], { cwd, input: `100644 blob ${blob}\t${LEDGER}\n${extra.join("")}` }).stdout.trim();
-  const who = `collab (${agent})`;
-  const when = iso();
-  const env = {
-    GIT_AUTHOR_NAME: who,
-    GIT_AUTHOR_EMAIL: EMAIL,
-    GIT_AUTHOR_DATE: when,
-    GIT_COMMITTER_NAME: who,
-    GIT_COMMITTER_EMAIL: EMAIL,
-    GIT_COMMITTER_DATE: when,
+// The newest known tip. The sessions on this machine share one look at the remote per maxAgeMs:
+// whoever finds the last one too old takes the lock and looks, the others use what is there.
+// Returns { tip, at, error }: the old tip and an error when the remote can't be reached.
+export function poll(ctx, { maxAgeMs, timeout } = {}) {
+  const fresh = () => {
+    const t = readTip(ctx.key);
+    const age = t ? Date.now() - t.at : -1;
+    return t && age >= 0 && age < (t.error ? Math.max(maxAgeMs, ERROR_MS) : maxAgeMs) ? t : null;
   };
-  const args = ["commit-tree", tree, ...(rev ? ["-p", rev] : []), "-F", "-"];
-  return git(args, { cwd, env, input: commitMessage(events, agent) }).stdout.trim();
+  const known = fresh();
+  if (known) return known;
+  if (timeout !== undefined && timeout < 500) return readTip(ctx.key) ?? { tip: null, at: 0 };
+  const got = withLock(pollLock(ctx.key), () => {
+    if (!fresh()) {
+      try {
+        tip(ctx, { timeout });
+      } catch (e) {
+        const was = readTip(ctx.key);
+        writeTip(ctx.key, { tip: was?.tip ?? null, error: e.message }, was?.since ?? 0);
+      }
+    }
+    return readTip(ctx.key);
+  }, { waitMs: 0, staleMs: 90_000 });
+  return got ?? readTip(ctx.key) ?? { tip: null, at: 0 };
+}
+
+// Best effort: another agent in this clone may hold the ref's lock, and the next command repairs it.
+const setMirror = (ctx, sha) => {
+  try {
+    run(ctx, ["update-ref", MIRROR, sha], { allowFail: true });
+  } catch {
+    // best effort after a push that already succeeded
+  }
+};
+
+function fetchInbox(ctx, { timeout } = {}) {
+  const r = net(ctx, ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", ctx.remote, REF], { timeout });
+  if (r.code !== 0) throw remoteError(ctx, "fetch", r);
+}
+
+// { path: text } of the inbox files at a commit, or null when this clone doesn't have all of it:
+// never fetched, or another agent's fetch is still writing it. The tree is written by anyone who
+// can push, so files that aren't ours and files too big to be ours are skipped.
+function load(ctx, sha) {
+  const files = new Map();
+  if (!sha) return files;
+  const want = [];
+  const ls = run(ctx, ["ls-tree", "-r", "-z", "-l", `${sha}^{tree}`], { allowFail: true });
+  if (ls.code !== 0) return null;
+  for (const rec of ls.stdout.split("\0")) {
+    const m = /^100644 blob ([0-9a-f]+) +(\d+)\t([\s\S]+)$/.exec(rec);
+    if (m && OURS.test(m[3]) && Number(m[2]) <= MAX_BLOB) want.push({ oid: m[1], path: m[3] });
+  }
+  if (!want.length) return files;
+  const buf = run(ctx, ["cat-file", "--batch"], { input: want.map((w) => `${w.oid}\n`).join(""), encoding: "buffer" }).stdout;
+  let at = 0;
+  for (const { path } of want) {
+    const nl = buf.indexOf(10, at);
+    const m = nl < 0 ? null : /^[0-9a-f]+ blob (\d+)$/.exec(buf.subarray(at, nl).toString("utf8"));
+    if (!m) return null;
+    const size = Number(m[1]);
+    files.set(path, buf.subarray(nl + 1, nl + 1 + size).toString("utf8"));
+    at = nl + 1 + size + 1;
+  }
+  return files;
+}
+
+// The inbox as it is on the remote now: { tip, files }.
+export function read(ctx, { timeout, ...opts } = {}) {
+  const end = timeout !== undefined ? Date.now() + timeout : null;
+  const rem = () => (end === null ? undefined : Math.max(0, end - Date.now()));
+  const sha = tip(ctx, { ...opts, timeout: rem() });
+  return readAt(ctx, sha, { ...opts, timeout: rem() });
+}
+
+// The inbox at a tip poll() found, fetching it when this clone doesn't have it.
+export function readAt(ctx, sha, { timeout, ...opts } = {}) {
+  const end = timeout !== undefined ? Date.now() + timeout : null;
+  const rem = () => (end === null ? undefined : Math.max(0, end - Date.now()));
+  let files = load(ctx, sha);
+  for (let i = 0; !files && i < 3; i++) {
+    const left = rem();
+    if (left !== undefined && left < 500) break;
+    if (i) pause(Math.min(150, left ?? 150));
+    const left2 = rem();
+    if (left2 !== undefined && left2 < 500) break;
+    fetchInbox(ctx, { ...opts, timeout: left2 });
+    files = load(ctx, sha);
+    if (files) setMirror(ctx, sha);
+  }
+  if (!files) throw new CollabError(EXIT.CONTENTION, "the inbox changed while it was being read; run the command again", { network: true });
+  return { tip: sha, files };
+}
+
+// The inbox at the newest tip this machine knows, when this clone has it: no network.
+export function readKnown(ctx) {
+  const sha = readTip(ctx.key)?.tip ?? null;
+  const files = sha ? load(ctx, sha) : null;
+  return files ? { tip: sha, files } : null;
+}
+
+// The inbox files at a commit already in this clone: no network.
+export const readLocal = (ctx, sha) => load(ctx, sha);
+
+// ---------------------------------------------------------------------------
+// Writing
+
+function commit(ctx, base, { changes, message, by }) {
+  const tmp = join(ctx.common, `collab-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  mkdirSync(tmp);
+  try {
+    const texts = [...changes].filter(([, t]) => t !== null);
+    texts.forEach(([, t], i) => writeFileSync(join(tmp, String(i)), normText(t)));
+    const oids = texts.length
+      ? git([`--git-dir=${ctx.common}`, "hash-object", "-w", "--no-filters", "--stdin-paths"], { cwd: tmp, input: texts.map((_, i) => `${i}\n`).join("") }).stdout.trim().split(/\r?\n/)
+      : [];
+    const zero = "0".repeat(base?.length ?? 40);
+    const gone = [...changes].filter(([, t]) => t === null).map(([p]) => `0 ${zero}\t${p}\n`);
+    const info = gone.concat(texts.map(([p], i) => `100644 ${oids[i]}\t${p}\n`));
+    const env = { GIT_INDEX_FILE: join(tmp, "index") };
+    if (base) run(ctx, ["read-tree", base], { env });
+    run(ctx, ["update-index", "--add", "--index-info"], { env, input: info.join("") });
+    const tree = run(ctx, ["write-tree"], { env }).stdout.trim();
+    const when = iso();
+    const name = `collab (${by})`;
+    const who = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: EMAIL, GIT_AUTHOR_DATE: when, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: EMAIL, GIT_COMMITTER_DATE: when };
+    return run(ctx, ["commit-tree", tree, ...(base ? ["-p", base] : []), "-F", "-"], { env: who, input: normText(message) }).stdout.trim();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 }
 
 // "ok", "race" (someone else moved the ref first), "network", or "error".
-export function classifyPush(r, ref) {
-  const line = r.stdout.split(/\r?\n/).find((l) => /^[ +\-*=!]\t/.test(l) && l.split("\t")[1]?.endsWith(`:${ref}`));
+export function classifyPush(r) {
+  const line = r.stdout.split(/\r?\n/).find((l) => /^[ +\-*=!]\t/.test(l) && l.split("\t")[1]?.endsWith(`:${REF}`));
   if (line?.startsWith("!")) {
-    if (/declined|denied|protected/i.test(line)) return "error";
-    if (/stale info|fetch first|non-fast-forward|rejected/i.test(line)) return "race";
-    return "error";
+    if (/declined|denied|protected|prohibited/i.test(line)) return "error";
+    if (/stale info|fetch first|non-fast-forward|cannot lock ref|failed to update ref|already exists|incorrect old value|\[rejected\]/i.test(line)) return "race";
+    return isNetwork(r) ? "network" : "error";
   }
   if (r.code === 0 && line) return "ok";
-  if (isNetwork(r)) return "network";
-  return "error";
+  return isNetwork(r) ? "network" : "error";
 }
 
-export function write({ cwd, pr, agent, auth, mutate, maxTries = 6, kind = "pr" }) {
-  checkKind(kind);
-  const ref = refFor(pr, kind);
-  const cacheRef = checkedCacheRef(agent, pr, kind);
-  const who = agent ?? "anon";
-  let races = 0;
-  let netFails = 0;
-  const onNetwork = (err) => {
-    netFails += 1;
-    if (netFails > NETWORK_RETRIES) throw err;
-    backoff(netFails);
+function push(ctx, sha, base, { timeout } = {}) {
+  // --no-verify: a repo's pre-push hook must not run its test suite for a message.
+  const r = net(ctx, ["-c", "push.gpgSign=false", "push", "--porcelain", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", `--force-with-lease=${REF}:${base ?? ""}`, ctx.pushTo, `${sha}:${REF}`], { timeout });
+  return { ...r, outcome: classifyPush(r) };
+}
+
+// Is commit part of the inbox's history at sha? A push can land although the client saw an error.
+export function landed(ctx, commitSha, sha) {
+  if (!sha || !commitSha) return false;
+  if (run(ctx, ["cat-file", "-e", `${commitSha}^{commit}`], { allowFail: true }).code !== 0) return false;
+  if (run(ctx, ["cat-file", "-e", `${sha}^{commit}`], { allowFail: true }).code !== 0) return false;
+  const r = run(ctx, ["merge-base", "--is-ancestor", commitSha, sha], { allowFail: true });
+  if (r.code > 1) throw remoteError(ctx, "read", { ...r, stderr: `connection: ${r.stderr}` });
+  return r.code === 0;
+}
+
+const major = (files) => parseInt(files.get("format") ?? "", 10) || FORMAT;
+
+// Applies mutate(files, tip) to the newest inbox until its push wins. mutate returns
+// { changes: Map(path -> text, or null to delete), message, by, result }; with no changes nothing
+// is written and result is returned. It may run several times, each time on newer files, so it must
+// not keep anything between runs.
+//
+// It starts from the newest tip this machine knows, without asking the remote: the push says whether
+// that was still the newest. What mutate refuses on such files, or finds nothing to do on, it is
+// asked again on fresh ones, so nobody is told "no such participant" because of an old copy. One
+// writer per repo and machine at a time: the others would only lose the race to it.
+export function write(ctx, mutate, { budgetMs = 60_000, minPushMs = 0, lockWaitMs = budgetMs, fresh = false, onBeforePush = null, onPushDone = null, recordPushCutOff = false } = {}) {
+  const deadline = Date.now() + budgetMs;
+  const held = withLock(writeLock(ctx.key), () => ({ value: writeLocked(ctx, mutate, deadline, { minPushMs, fresh, onBeforePush, onPushDone, recordPushCutOff }) }), { waitMs: Math.max(0, Math.min(budgetMs, lockWaitMs)), staleMs: 150_000 });
+  if (!held) throw new CollabError(EXIT.CONTENTION, "another session on this machine is writing to the inbox; run the command again", { lockBusy: true });
+  return held.value;
+}
+
+function writeLocked(ctx, mutate, deadline, { minPushMs = 0, fresh = false, onBeforePush = null, onPushDone = null, recordPushCutOff = false } = {}) {
+  const rem = () => deadline - Date.now();
+  const timeout = () => {
+    const left = rem();
+    if (left <= 0) throw new CollabError(EXIT.CONTENTION, "the inbox write ran out of time; run the command again", { network: true });
+    return Math.min(NETWORK_MS, left);
   };
-
-  for (;;) {
-    let current;
-    try {
-      current = read({ cwd, pr, agent, auth, kind });
-    } catch (e) {
-      if (!(e instanceof CollabError) || !e.details?.network) throw e;
-      onNetwork(e);
-      continue;
-    }
-    const rev = current?.rev ?? null;
-    const next = mutate(current ? current.ledger : null, rev);
-    if (next == null) return { ledger: current?.ledger ?? null, rev, events: [] };
-    const events = next.events ?? [];
-    const commit = makeCommit(cwd, next.ledger, events, rev, who, next.files);
-
-    const r = git(["push", "--porcelain", "origin", `${commit}:${ref}`, `--force-with-lease=${ref}:${rev ?? ""}`], {
-      cwd,
-      auth,
-      allowFail: true,
-    });
-    const result = classifyPush(r, ref);
-    if (result === "ok") {
-      git(["update-ref", cacheRef, commit], { cwd });
-      return { ledger: next.ledger, rev: commit, events };
-    }
-    if (result === "race") {
-      races += 1;
-      if (races >= maxTries) {
-        throw new CollabError(EXIT.CONTENTION, `gave up writing the ledger for ${what(pr, kind)} after ${races} lost races`, {
-          tries: races,
-        });
-      }
-      backoff(races);
-      continue;
-    }
-    const err = new CollabError(EXIT.ENV, `could not push the ledger for ${what(pr, kind)}`, {
-      stderr: r.stderr.trim(),
-      stdout: r.stdout.trim(),
-      code: r.code,
-      network: result === "network",
-    });
-    if (result === "network") {
-      onNetwork(err);
-      continue;
-    }
-    throw err;
-  }
-}
-
-// Every ledger of one kind on origin, [{ n, ledger, rev }] in numeric order. One fetch mirrors
-// refs/collab/<kind>-* into this agent's cache refs (--prune drops deleted ones); a ref whose
-// ledger.json is missing or can't be parsed is skipped.
-export function list({ cwd, agent, auth, kind = "pr" }) {
-  checkKind(kind);
-  checkAgent(agent);
-  const prefix = `refs/collab-cache/${agent ?? "anon"}/${kind}-`;
-  const spec = `+refs/collab/${kind}-*:${prefix}*`;
-  const r = git(["fetch", "--prune", "--no-tags", "--no-write-fetch-head", "origin", spec], { cwd, auth, allowFail: true });
-  if (r.code !== 0) throw networkError(`could not fetch the ${kind === "plan" ? "plan" : "PR"} ledgers`, r);
-  const refs = git(["for-each-ref", "--format=%(refname)", `refs/collab-cache/${agent ?? "anon"}/`], { cwd }).stdout;
-  const out = [];
-  for (const name of refs.split(/\r?\n/)) {
-    if (!name.startsWith(prefix)) continue;
-    const tail = name.slice(prefix.length);
-    if (!/^[1-9]\d*$/.test(tail)) continue;
-    let got = null;
-    try {
-      got = readCache(cwd, name);
-    } catch {
-      got = null; // not a ledger we can read: skip it
-    }
-    if (got) out.push({ n: Number(tail), ledger: got.ledger, rev: got.rev });
-  }
-  return out.sort((a, b) => a.n - b.n);
-}
-
-// Events from the cached ref's commit trailers, newest first. Call read() first to refresh.
-export function history({ cwd, pr, agent, limit = 10, kind = "pr" }) {
-  checkKind(kind);
-  return logEvents(cwd, checkedCacheRef(agent, pr, kind), limit).slice(0, limit);
-}
-
-// Events with seq above afterSeq from the cached ref, oldest first: what an agent has not read yet.
-// Local only, like history(). At most `limit` commits back are searched, so a reader that fell far
-// behind gets the newest part.
-export function eventsSince({ cwd, pr, agent, afterSeq = 0, limit = 200, kind = "pr" }) {
-  checkKind(kind);
-  const after = Number(afterSeq) || 0;
-  return logEvents(cwd, checkedCacheRef(agent, pr, kind), limit)
-    .filter((h) => Number(h.event?.seq) > after)
-    .reverse();
-}
-
-// { sha, at, event } for the events in the last `commits` commits of a ref, newest first.
-function logEvents(cwd, cacheRef, commits) {
-  const head = git(["rev-parse", "--verify", "--quiet", `${cacheRef}^{commit}`], { cwd, allowFail: true });
-  if (head.code !== 0) return [];
-  const log = git(["log", head.stdout.trim(), "-n", String(commits), "--format=%H%x1f%cI%x1f%B%x1e"], { cwd }).stdout;
-  const result = [];
-  for (const record of log.split("\x1e")) {
-    const [sha, date, body] = record.replace(/^\s+/, "").split("\x1f");
-    if (!sha || body === undefined) continue;
-    const at = new Date(date).toISOString();
-    const events = [];
-    for (const line of body.split(/\r?\n/)) {
-      if (!line.startsWith(TRAILER)) continue;
+  let fails = 0;
+  let races = 0;
+  let sent = null; // our commit, when its push ended in a network error
+  let activeSha = null;
+  let known = fresh ? null : readKnown(ctx);
+  let pushCutOff = false;
+  let pushBase = null;
+  let pushSpent = 0;
+  try {
+    for (;;) {
       try {
-        events.push(JSON.parse(line.slice(TRAILER.length)));
-      } catch {
-        // not ours or truncated: skip it
+        const guess = known !== null;
+        const at = known ?? read(ctx, { timeout: timeout() });
+        known = null;
+        if (sent) {
+          if (landed(ctx, sent.sha, at.tip)) {
+            clearPushBackoff(ctx.key);
+            setMirror(ctx, at.tip);
+            onPushDone?.(sent.sha, "ok");
+            activeSha = null;
+            return sent.result;
+          }
+          onPushDone?.(sent.sha, at.tip !== sent.base ? "refused" : "uncertain");
+          activeSha = null;
+          sent = null;
+        }
+        if (major(at.files) > FORMAT) throw new CollabError(EXIT.UNSUPPORTED, `this repo's inbox was written by a newer collab (format ${major(at.files)}). Update collab, then try again.`);
+        let next;
+        try {
+          next = mutate(at.files, at.tip);
+        } catch (e) {
+          if (guess && e instanceof CollabError) continue;
+          throw e;
+        }
+        if (!next.changes.size) {
+          if (guess) continue;
+          return next.result;
+        }
+        if (minPushMs && rem() < minPushMs) throw new CollabError(EXIT.CONTENTION, "the inbox write ran out of time; run the command again");
+        const sha = commit(ctx, at.tip, next);
+        onBeforePush?.({ sha, base: at.tip, result: next.result });
+        activeSha = sha;
+        const pushAt = Date.now();
+        const r = push(ctx, sha, at.tip, { timeout: timeout() });
+        if (r.outcome === "ok") {
+          clearPushBackoff(ctx.key);
+          setMirror(ctx, sha);
+          writeTip(ctx.key, { tip: sha });
+          onPushDone?.(sha, "ok");
+          activeSha = null;
+          return next.result;
+        }
+        if (r.outcome === "network") {
+          if (r.timedOut) {
+            pushCutOff = true;
+            pushBase = at.tip ?? null;
+            pushSpent += Date.now() - pushAt;
+          }
+          sent = { sha, base: at.tip, result: next.result };
+          throw remoteError(ctx, "write to", r);
+        }
+        onPushDone?.(sha, "refused");
+        activeSha = null;
+        if (r.outcome === "error") throw Object.assign(remoteError(ctx, "write to", r), { fatal: true });
+        races += 1;
+        const wait = Math.round((60 + Math.random() * 340) * Math.min(races, 6));
+        if (rem() <= wait || (minPushMs && rem() - wait < minPushMs)) throw new CollabError(EXIT.CONTENTION, `the inbox was busy: lost ${races} races writing to it; run the command again`, { races });
+        pause(wait);
+      } catch (e) {
+        if (!(e instanceof CollabError) || e.fatal || !e.details?.network) {
+          if (recordPushCutOff && pushCutOff && pushSpent >= 4500) writePushBackoff(ctx.key, pushBase);
+          throw e;
+        }
+        fails += 1;
+        const wait = Math.round((60 + Math.random() * 340) * Math.min(fails * 2, 6));
+        if (fails > NETWORK_RETRIES || rem() <= wait) {
+          if (recordPushCutOff && pushCutOff && pushSpent >= 4500) writePushBackoff(ctx.key, pushBase);
+          throw e;
+        }
+        pause(wait);
       }
     }
-    // Events in one commit were applied in order, so the last one is the newest.
-    for (const event of events.reverse()) result.push({ sha, at, event });
+  } finally {
+    if (activeSha) onPushDone?.(activeSha, "uncertain");
   }
-  return result;
 }
 
-// Deletes the ledger on origin and this clone's cached copies of it.
-export function remove({ cwd, pr, auth, kind = "pr" }) {
-  checkKind(kind);
-  const ref = refFor(pr, kind);
-  const r = git(["push", "--porcelain", "origin", `:${ref}`], { cwd, auth, allowFail: true });
-  const line = r.stdout.split(/\r?\n/).find((l) => l.split("\t")[1] === `:${ref}`);
-  const gone = /remote ref does not exist/i.test(r.stderr + r.stdout);
-  if (!(r.code === 0 && line && !line.startsWith("!")) && !gone) {
-    throw networkError(`could not delete the ledger for ${what(pr, kind)}`, r);
+// ---------------------------------------------------------------------------
+// The archive
+
+const SEP = "\x1f";
+const END = "\x1e";
+
+// Newest first: [{ sha, at, by, subject }] of the newest commits, or of those with one trailer
+// line ("Collab-Thread: 12").
+export function history(ctx, sha, { limit = 20, trailer = null } = {}) {
+  if (!sha) return [];
+  const escaped = trailer ? trailer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+  const filter = trailer ? ["-E", `--grep=^${escaped}$`] : [];
+  const out = run(ctx, ["log", sha, ...filter, `--format=%H${SEP}%cI${SEP}%an${SEP}%s${SEP}%(trailers:only,unfold)${END}`, "-n", String(trailer ? Math.max(limit, 200) : limit)]).stdout;
+  const list = [];
+  for (const rec of out.split(END)) {
+    const [h, date, by, subject, trailers] = rec.replace(/^\s+/, "").split(SEP);
+    if (!h || trailers === undefined) continue;
+    if (trailer && !trailers.split(/\r?\n/).includes(trailer)) continue;
+    list.push({ sha: h, at: Number.isNaN(Date.parse(date)) ? "" : new Date(date).toISOString(), by, subject });
   }
-  const caches = git(["for-each-ref", "--format=%(refname)", "refs/collab-cache/"], { cwd }).stdout;
-  for (const name of caches.split(/\r?\n/)) {
-    if (name.endsWith(`/${kind}-${pr}`)) git(["update-ref", "-d", name], { cwd, allowFail: true });
-  }
+  return list.slice(0, limit);
+}
+
+// Can anyone read this repo? An anonymous ls-remote answers, without any API. Null when unknown.
+export function isPublic(ctx) {
+  if (!ctx.repo) return null;
+  const env = { GIT_ASKPASS: "echo", SSH_ASKPASS: "echo", GH_TOKEN: "", GITHUB_TOKEN: "" };
+  const r = git(["-c", "credential.helper=", "-c", "http.extraHeader=", "ls-remote", `https://github.com/${ctx.repo}.git`, "HEAD"], { cwd: ctx.common, env, allowFail: true, timeout: 15_000 });
+  if (r.code === 0) return true;
+  return r.timedOut || /could not resolve|connection/i.test(r.stderr) ? null : false;
 }

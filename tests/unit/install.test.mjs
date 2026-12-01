@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -21,7 +21,7 @@ const same = (a, b) => realpathSync(a).toLowerCase() === realpathSync(b).toLower
 
 // Every link under home is removed before the recursive rm, so a junction can never take SKILL with it.
 function cleanup(home) {
-  for (const rel of [".claude/skills/collab", ".codex/skills/collab", ".collab/skill"]) {
+  for (const rel of [".claude/skills/collab", ".codex/skills/collab", ".gemini/skills/collab", ".collab/skill"]) {
     const p = path.join(home, rel);
     if (isLink(p)) unlinkSync(p);
   }
@@ -276,5 +276,4 @@ function lstatOrNull(p) {
 
 test("linkTarget is null for a real directory", () => {
   assert.equal(linkTarget(SKILL), null);
-  assert.equal(typeof cpSync, "function");
 });

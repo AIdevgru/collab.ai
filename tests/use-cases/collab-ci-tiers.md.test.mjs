@@ -38,8 +38,8 @@ test("Windows runs only where a change is about to reach the default branch", ()
   assert.deepEqual(fast, ["ubuntu-latest"]);
   assert.equal(runs(ctx("push")), true, "a push to main");
   assert.equal(runs(ctx("pull_request", "main")), true, "a PR into main");
-  assert.equal(runs(ctx("pull_request", "feat/clamp-sum-mean")), false, "a collab sub-PR into its PR branch");
-  assert.equal(runs(ctx("workflow_dispatch"), { full: false }), false, "a collab verify dispatch");
+  assert.equal(runs(ctx("pull_request", "feat/clamp-sum-mean")), false, "a stacked PR into another branch");
+  assert.equal(runs(ctx("workflow_dispatch"), { full: false }), false, "a dispatch without full");
   assert.equal(runs(ctx("workflow_dispatch")), false, "a dispatch without inputs");
   assert.equal(runs(ctx("workflow_dispatch"), { full: true }), true, "a dispatch with full checked");
 });
@@ -63,7 +63,7 @@ test("every test file npm test runs is in exactly one shard, on each OS", () => 
   // testFiles walks tests/ for *.test.mjs: the files npm test's glob matches.
   assert.equal(PKG.scripts.test, 'node --test "tests/**/*.test.mjs"');
   const files = testFiles();
-  assert.ok(files.length > 30, `found ${files.length} test files`);
+  assert.ok(files.length >= 10, `found ${files.length} test files`);
   assert.ok(files.includes("tests/use-cases/collab-ci-tiers.md.test.mjs"));
   const n = shardCount();
   for (const os of ["linux", "win32"]) {
@@ -98,12 +98,12 @@ test("CI logs each file's time, and --update reads it back into test-times.json"
   // to this run instead of to its reporter.
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
-  const r = spawnSync(process.execPath, ["--test", `--test-reporter=${REPORTER}`, "tests/unit/glob.test.mjs", "tests/unit/identity.test.mjs"],
+  const r = spawnSync(process.execPath, ["--test", `--test-reporter=${REPORTER}`, "tests/unit/package.test.mjs", "tests/unit/opencode.test.mjs"],
     { cwd: ROOT, encoding: "utf8", env });
   assert.equal(r.status, 0, r.stderr);
   const line = new RegExp(`^Test times on ${process.platform} \\(ms\\): (\\{.*\\})$`, "m").exec(r.stdout);
   assert.ok(line, r.stdout);
-  assert.deepEqual(Object.keys(JSON.parse(line[1])).sort(), ["tests/unit/glob.test.mjs", "tests/unit/identity.test.mjs"]);
+  assert.deepEqual(Object.keys(JSON.parse(line[1])).sort(), ["tests/unit/opencode.test.mjs", "tests/unit/package.test.mjs"]);
   // Logs as `gh run view --log` prints them: job, step, timestamp, then the line.
   const log = [
     "test (ubuntu-latest, node 22, shard 1/3)\tRun node scripts/test-shard.mjs 1/3\t2026-11-28T00:03:11Z Test times on linux (ms): {\"tests/a.test.mjs\":500,\"tests/gone.test.mjs\":9}",

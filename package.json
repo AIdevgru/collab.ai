@@ -1,9 +1,9 @@
 {
   "name": "collab.ai",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
-  "description": "/collab: Claude, Codex, Gemini and Grok split, build and cross-review one GitHub PR, with a live status dashboard in the PR.",
+  "description": "/collab: Claude Code, Codex, Gemini CLI and opencode work on one repo together, through an inbox for each of them that lives in git.",
   "type": "module",
   "engines": { "node": ">=22" },
   "bin": { "collab": "skills/collab/bin/collab.mjs" },

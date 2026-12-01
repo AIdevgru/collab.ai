@@ -1,449 +1,488 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { after, before, describe, test } from "node:test";
-import { CollabError, EXIT } from "../../skills/collab/lib/errors.mjs";
-import { git, hashText } from "../../skills/collab/lib/git.mjs";
-import {
-  KINDS,
-  cacheRefFor,
-  classifyPush,
-  commitMessage,
-  history,
-  list,
-  read,
-  refFor,
-  remove,
-  write,
-} from "../../skills/collab/lib/store.mjs";
-import { makeRepo, sh } from "../helpers/bare-remote.mjs";
-import { withNow } from "../helpers/clock.mjs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { HOME } from "../helpers/world.mjs";
+import { makeRepo, reap, sh } from "../helpers/bare-remote.mjs";
+import { git, longPath } from "../../skills/collab/lib/git.mjs";
+import * as inbox from "../../skills/collab/lib/inbox.mjs";
+import { readTip, repoDir, writeTip } from "../../skills/collab/lib/machine.mjs";
+import * as store from "../../skills/collab/lib/store.mjs";
 
-let repo;
-let a; // alice's clone
-let b; // bob's clone
-before(() => {
-  repo = makeRepo();
-  a = repo.clone("a");
-  b = repo.clone("b");
-});
+const repo = makeRepo();
 after(() => repo.cleanup());
+const a = repo.clone("a");
+const put = (files) => ({ changes: new Map(Object.entries(files)), message: "test\n", by: "t", result: files });
+const refOf = (remote = repo.remote) => sh(["for-each-ref", "--format=%(objectname)", store.REF], remote) || null;
 
-const tryRev = (cwd, ref) => {
-  const r = spawnSync("git", ["rev-parse", "--verify", "--quiet", ref], { cwd, encoding: "utf8", windowsHide: true });
-  return r.status === 0 ? r.stdout.trim() : null;
-};
-const remoteRev = (pr) => tryRev(repo.remote, refFor(pr));
-const chain = (pr) => sh(["rev-list", "--parents", refFor(pr)], repo.remote).split(/\r?\n/).map((l) => l.split(" "));
-
-const ev = (agent, type, extra = {}) => ({ v: 1, at: "2026-11-16T12:00:00.000Z", agent, type, data: {}, ...extra });
-
-// mutate that creates { seq, counter, log } or increments it.
-const bump = (agent) => (cur) => {
-  const l = cur ?? { seq: 0, counter: 0, log: [] };
-  return { ledger: { seq: l.seq + 1, counter: l.counter + 1, log: [...l.log, agent] }, events: [ev(agent, "test.inc")] };
-};
-
-describe("read and write", () => {
-  test("read is null when the PR has no ledger", () => {
-    assert.equal(read({ cwd: a, pr: 1, agent: "alice" }), null);
-    assert.equal(tryRev(a, cacheRefFor("alice", 1)), null);
+describe("reading and writing", () => {
+  test("the first write makes the ref; no branch, no working tree, no index is touched", () => {
+    const ctx = store.open(a);
+    assert.equal(store.tip(ctx), null);
+    assert.deepEqual(store.read(ctx), { tip: null, files: new Map() });
+    writeFileSync(path.join(a, "dirty.txt"), "mine");
+    sh(["add", "dirty.txt"], a);
+    const was = [sh(["status", "--porcelain"], a), sh(["rev-parse", "HEAD"], a), sh(["for-each-ref", "refs/heads", "refs/tags", "refs/remotes"], a)];
+    store.write(ctx, () => put({ next: "1\n", "agents/ann.json": "{}\n" }));
+    assert.deepEqual([sh(["status", "--porcelain"], a), sh(["rev-parse", "HEAD"], a), sh(["for-each-ref", "refs/heads", "refs/tags", "refs/remotes"], a)], was);
+    assert.equal(sh(["for-each-ref", "refs/heads", "--format=%(refname)"], repo.remote).includes("collab"), false);
+    assert.deepEqual([...store.read(ctx).files], [["agents/ann.json", "{}\n"], ["next", "1\n"]]);
+    assert.equal(sh(["log", "-1", "--format=%an <%ae>", store.REF], repo.remote), "collab (t) <collab@noreply.invalid>", "no person's name or address");
   });
 
-  test("write creates one pretty ledger.json, authored by collab (<agent>) at clock time", async () => {
-    const res = await withNow("2026-11-16T17:01:02.345Z", () =>
-      write({ cwd: a, pr: 2, agent: "alice", mutate: () => ({ ledger: { seq: 1, n: "é" }, events: [ev("alice", "test.create")] }) }),
-    );
-    assert.equal(res.rev, remoteRev(2));
-    assert.equal(tryRev(a, cacheRefFor("alice", 2)), res.rev);
-    assert.deepEqual(res.ledger, { seq: 1, n: "é" });
-    assert.equal(res.events.length, 1);
-
-    const tree = sh(["ls-tree", res.rev], repo.remote);
-    assert.match(tree, /^100644 blob [0-9a-f]{40}\tledger\.json$/);
-    assert.equal(sh(["cat-file", "blob", `${res.rev}:ledger.json`], repo.remote), JSON.stringify({ seq: 1, n: "é" }, null, 2));
-    const raw = spawnSync("git", ["cat-file", "blob", `${res.rev}:ledger.json`], { cwd: repo.remote, encoding: "utf8" }).stdout;
-    assert.ok(raw.endsWith("}\n"));
-
-    const meta = sh(["log", "-1", "--format=%an <%ae>|%cn <%ce>|%aI|%cI|%P", res.rev], repo.remote).split("|");
-    assert.deepEqual(meta, [
-      "collab (alice) <collab@users.noreply.github.com>",
-      "collab (alice) <collab@users.noreply.github.com>",
-      "2026-11-16T17:01:02Z",
-      "2026-11-16T17:01:02Z",
-      "",
-    ]);
-
-    assert.deepEqual(read({ cwd: b, pr: 2, agent: "bob" }), { ledger: { seq: 1, n: "é" }, rev: res.rev });
+  test("null deletes; files that aren't the inbox's are kept on the ref but not read", () => {
+    const ctx = store.open(a);
+    store.write(ctx, () => put({ "agents/ann.json": null, "format": "1\n" }));
+    assert.deepEqual([...store.read(ctx).files.keys()], ["format", "next"]);
+    store.write(ctx, () => put({ "other/thing.txt": "x\n" }));
+    assert.deepEqual([...store.read(ctx).files.keys()], ["format", "next"]);
+    assert.match(sh(["ls-tree", "-r", "--name-only", store.REF], repo.remote), /other\/thing\.txt/);
   });
 
-  test("create-only: of two creators exactly one wins, and the other sees the winner on retry", () => {
+  test("nothing to change writes nothing", () => {
+    const ctx = store.open(a);
+    const was = refOf();
+    assert.equal(store.write(ctx, () => ({ changes: new Map(), result: "same" })), "same");
+    assert.equal(refOf(), was);
+  });
+
+  test("works from a subfolder, a worktree and a worktree that is gone", () => {
+    const wt = path.join(repo.dir, "wt");
+    sh(["worktree", "add", "--quiet", wt, "-b", "side"], a);
+    const sub = path.join(a, "sub");
+    mkdirSync(sub, { recursive: true });
+    const ctx = store.open(wt);
+    assert.equal(ctx.common, store.open(sub).common);
+    sh(["worktree", "remove", wt], a);
+    assert.ok(store.read(ctx).tip);
+  });
+
+  test("a folder that is no clone, or has no such remote, says so", () => {
+    assert.throws(() => store.open(HOME), /inside a clone/);
+    const lone = path.join(repo.dir, "lone");
+    mkdirSync(lone);
+    sh(["init", "--quiet"], lone);
+    assert.throws(() => store.open(lone), /no remote called "origin"/);
+  });
+
+  test("two clones of one repo share a key, whatever the form of the URL", () => {
+    assert.equal(store.open(a).key, store.open(repo.clone("a2")).key);
+  });
+});
+
+describe("the clone's settings", () => {
+  // git's own rule: of a setting given twice, the clone's counts, not the user's.
+  test("a clone's own name, login and remote win over the user's", () => {
+    const dir = repo.clone("settings");
+    const globalFile = path.join(repo.dir, "gitconfig");
+    const was = process.env.GIT_CONFIG_GLOBAL;
+    writeFileSync(globalFile, "[user]\n\tname = everywhere\n[collab]\n\tlogin = work\n\tremote = nowhere\n");
+    process.env.GIT_CONFIG_GLOBAL = globalFile;
+    try {
+      for (const [k, v] of [["user.name", "here"], ["collab.login", "home"], ["collab.remote", "origin"]]) sh(["config", k, v], dir);
+      const ctx = store.open(dir);
+      assert.deepEqual([ctx.userName, ctx.login, ctx.remote], ["here", "home", "origin"]);
+      for (const k of ["user.name", "collab.login", "collab.remote"]) sh(["config", "--unset", k], dir);
+      sh(["remote", "add", "nowhere", repo.remote], dir);
+      assert.deepEqual([store.open(dir).userName, store.open(dir).login, store.open(dir).remote], ["everywhere", "work", "nowhere"]);
+    } finally {
+      if (was === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = was;
+    }
+  });
+
+  test("a remote with several URLs is read from its first, as git does", () => {
+    const dir = repo.clone("urls");
+    const key = store.open(dir).key;
+    sh(["remote", "set-url", "--add", "origin", "https://example.invalid/mirror.git"], dir);
+    assert.equal(store.open(dir).key, key);
+  });
+});
+
+describe("races", () => {
+  test("a writer that lost starts over from what is there now", () => {
+    const one = store.open(a);
+    const two = store.open(repo.clone("b"));
+    let runs = 0;
+    store.write(one, (files) => {
+      runs += 1;
+      // While the first writer thinks, another machine writes.
+      if (runs === 1) {
+        const known = readTip(one.key);
+        process.env.COLLAB_HOME += "-other";
+        store.write(two, () => put({ "agents/bob.json": "{}\n" }));
+        process.env.COLLAB_HOME = process.env.COLLAB_HOME.replace(/-other$/, "");
+        writeTip(one.key, known);
+      }
+      return put({ "agents/cat.json": `{"saw":${files.has("agents/bob.json")}}\n` });
+    });
+    assert.equal(runs, 2);
+    assert.equal(store.read(one).files.get("agents/cat.json"), '{"saw":true}\n');
+  });
+
+  test("what is refused on an old copy is asked again on a fresh one", () => {
+    const ctx = store.open(a);
+    const old = readTip(ctx.key);
+    store.write(ctx, () => put({ "agents/dan.json": "{}\n" }));
+    writeTip(ctx.key, old);
     const seen = [];
-    let bobWon = null;
-    const res = write({
-      cwd: a,
-      pr: 3,
-      agent: "alice",
-      mutate(cur, rev) {
-        seen.push({ cur, rev });
-        if (cur) return null; // someone else created it: nothing to do
-        // Bob creates the ledger between Alice's read and her push.
-        bobWon = write({ cwd: b, pr: 3, agent: "bob", mutate: () => ({ ledger: { creator: "bob" }, events: [ev("bob", "test.create")] }) });
-        return { ledger: { creator: "alice" }, events: [ev("alice", "test.create")] };
-      },
+    store.write(ctx, (files) => {
+      seen.push(files.has("agents/dan.json"));
+      return files.has("agents/dan.json") ? { changes: new Map(), result: 1 } : inbox.send(new Map(), { from: "x", now: "2026-11-30T10:00:00Z", to: ["y"], kind: "ask" });
     });
-    assert.equal(seen.length, 2);
-    assert.deepEqual(seen[0], { cur: null, rev: null });
-    assert.deepEqual(seen[1], { cur: { creator: "bob" }, rev: bobWon.rev });
-    assert.deepEqual(res, { ledger: { creator: "bob" }, rev: bobWon.rev, events: [] });
-    assert.equal(remoteRev(3), bobWon.rev);
-    assert.equal(chain(3).length, 1);
+    assert.deepEqual(seen, [false, true]);
   });
 
-  test("compare-and-swap: a stale update retries on top of the newer ledger", () => {
-    write({ cwd: a, pr: 4, agent: "alice", mutate: bump("alice") });
-    const revs = [];
-    let alice2 = null;
-    const res = write({
-      cwd: b,
-      pr: 4,
-      agent: "bob",
-      mutate(cur, rev) {
-        revs.push(rev);
-        if (!alice2) alice2 = write({ cwd: a, pr: 4, agent: "alice", mutate: bump("alice") });
-        return bump("bob")(cur);
-      },
-    });
-    assert.equal(revs.length, 2);
-    assert.equal(revs[1], alice2.rev);
-    assert.deepEqual(res.ledger, { seq: 3, counter: 3, log: ["alice", "alice", "bob"] });
-    assert.equal(remoteRev(4), res.rev);
-    const links = chain(4);
-    assert.equal(links.length, 3);
-    assert.ok(links.every((l) => l.length <= 2), "every commit has at most one parent");
-    assert.deepEqual(links[0], [res.rev, alice2.rev]);
-  });
-
-  test("gives up with CONTENTION after maxTries lost races", () => {
-    write({ cwd: a, pr: 5, agent: "alice", mutate: bump("alice") });
-    let calls = 0;
-    assert.throws(
-      () =>
-        write({
-          cwd: b,
-          pr: 5,
-          agent: "bob",
-          maxTries: 2,
-          mutate(cur) {
-            calls += 1;
-            write({ cwd: a, pr: 5, agent: "alice", mutate: bump("alice") }); // always beat bob
-            return bump("bob")(cur);
-          },
-        }),
-      (e) => e instanceof CollabError && e.code === EXIT.CONTENTION,
-    );
-    assert.equal(calls, 2);
-    assert.deepEqual(read({ cwd: a, pr: 5, agent: "alice" }).ledger.log, ["alice", "alice", "alice"]);
-  });
-
-  test("an error thrown by mutate propagates without retrying or writing", () => {
-    const first = write({ cwd: a, pr: 6, agent: "alice", mutate: bump("alice") });
-    let calls = 0;
-    const precondition = new CollabError(EXIT.PRECONDITION, "not owner");
-    assert.throws(
-      () =>
-        write({
-          cwd: b,
-          pr: 6,
-          agent: "bob",
-          mutate() {
-            calls += 1;
-            throw precondition;
-          },
-        }),
-      (e) => e === precondition,
-    );
-    assert.equal(calls, 1);
-    assert.throws(
-      () =>
-        write({
-          cwd: b,
-          pr: 6,
-          agent: "bob",
-          mutate() {
-            throw new TypeError("a bug");
-          },
-        }),
-      TypeError,
-    );
-    assert.equal(remoteRev(6), first.rev);
-  });
-
-  test("mutate returning null writes nothing", () => {
-    assert.deepEqual(write({ cwd: a, pr: 7, agent: "alice", mutate: () => null }), { ledger: null, rev: null, events: [] });
-    assert.equal(remoteRev(7), null);
-
-    const first = write({ cwd: a, pr: 7, agent: "alice", mutate: bump("alice") });
-    const again = write({ cwd: b, pr: 7, agent: "bob", mutate: () => null });
-    assert.deepEqual(again, { ledger: first.ledger, rev: first.rev, events: [] });
-    assert.equal(remoteRev(7), first.rev);
-    assert.equal(chain(7).length, 1);
-  });
-
-  test("two agents can share one clone because each has its own cache ref", () => {
-    write({ cwd: a, pr: 8, agent: "alice", mutate: bump("alice") });
-    const res = write({ cwd: a, pr: 8, agent: "carol", mutate: bump("carol") });
-    assert.deepEqual(res.ledger.log, ["alice", "carol"]);
-    assert.equal(tryRev(a, cacheRefFor("carol", 8)), res.rev);
-    assert.notEqual(tryRev(a, cacheRefFor("alice", 8)), res.rev); // alice's copy refreshes on her next read
-    assert.equal(cacheRefFor(undefined, 8), "refs/collab-cache/anon/pr-8");
-  });
-});
-
-describe("failures", () => {
-  test("read and write throw ENV when origin can't be reached", () => {
-    const c = repo.clone("broken");
-    sh(["remote", "set-url", "origin", `${repo.dir}/no-such-remote.git`], c);
-    assert.throws(
-      () => read({ cwd: c, pr: 1, agent: "x" }),
-      (e) => e instanceof CollabError && e.code === EXIT.ENV && e.details.network === true,
-    );
-    let calls = 0;
-    assert.throws(
-      () =>
-        write({
-          cwd: c,
-          pr: 1,
-          agent: "x",
-          mutate: () => {
-            calls += 1;
-            return { ledger: {}, events: [] };
-          },
-        }),
-      (e) => e instanceof CollabError && e.code === EXIT.ENV,
-    );
-    assert.equal(calls, 0);
-  });
-
-  test("an agent id that can't be part of a ref name is a precondition error", () => {
-    for (const agent of ["bad id", "a/b", "../x", "x.lock", "-x", "x."]) {
-      assert.throws(() => read({ cwd: a, pr: 1, agent }), (e) => e.code === EXIT.PRECONDITION, agent);
-    }
-    assert.throws(() => write({ cwd: a, pr: 1, agent: "a b", mutate: () => null }), (e) => e.code === EXIT.PRECONDITION);
-    assert.equal(read({ cwd: a, pr: 1, agent: "codex-7k2p" }), null);
-    assert.equal(read({ cwd: a, pr: 1 }), null); // anon
-  });
-
-  test("classifyPush sorts porcelain results", () => {
-    const ref = "refs/collab/pr-1";
-    const r = (code, stdout, stderr = "") => classifyPush({ code, stdout, stderr }, ref);
-    const line = (flag, summary) => `To origin\n${flag}\tabc:${ref}\t${summary}\nDone\n`;
-    assert.equal(r(0, line("*", "[new reference]")), "ok");
-    assert.equal(r(0, line(" ", "abc..def")), "ok");
-    assert.equal(r(0, line("=", "[up to date]")), "ok");
-    assert.equal(r(1, line("!", "[rejected] (stale info)")), "race");
-    assert.equal(r(1, line("!", "[rejected] (fetch first)")), "race");
-    assert.equal(r(1, line("!", "[rejected] (non-fast-forward)")), "race");
-    assert.equal(r(1, line("!", "[remote rejected] (cannot lock ref 'refs/collab/pr-1')")), "race");
-    assert.equal(r(1, line("!", "[remote rejected] (pre-receive hook declined)")), "error");
-    assert.equal(r(1, line("!", "[remote rejected] (permission denied)")), "error");
-    assert.equal(r(128, "", "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com"), "network");
-    assert.equal(r(128, "", "ssh: connect to host github.com port 22: Connection timed out"), "network");
-    assert.equal(r(128, "", "fatal: something odd"), "network");
-    assert.equal(r(1, "To origin\nDone\n", "error: src refspec abc does not match any"), "error");
-  });
-});
-
-describe("history", () => {
-  test("commit messages carry a summary line and one trailer per event", () => {
-    const e1 = ev("alice", "task.claim", { task: "T1" });
-    const e2 = ev("alice", "task.note", { task: "T1", data: { body: "line one\nline two" } });
-    assert.equal(
-      commitMessage([e1, e2], "alice"),
-      `collab: alice task.claim T1\n\nCollab-Event: ${JSON.stringify(e1)}\nCollab-Event: ${JSON.stringify(e2)}\n`,
-    );
-    assert.match(commitMessage([ev("bob", "plan", { data: { summary: "bob planned\n5 tasks" } })], "bob"), /^collab: bob planned 5 tasks\n\n/);
-    assert.equal(commitMessage([], "bob"), "collab: bob update\n");
-  });
-
-  test("history returns events newest first from the cache ref", async () => {
-    const pr = 20;
-    const e1 = ev("alice", "agent.join");
-    const e2 = ev("alice", "task.claim", { task: "T1" });
-    const e3 = ev("alice", "task.lease", { task: "T1" });
-    const e4 = ev("alice", "task.note", { task: "T1", data: { summary: "alice noted T1", body: "Collab-Event: not a trailer\nx" } });
-    const step = (events) => (cur) => ({ ledger: { seq: (cur?.seq ?? 0) + 1 }, events });
-    const w1 = await withNow("2026-11-16T10:00:00.000Z", () => write({ cwd: a, pr, agent: "alice", mutate: step([e1]) }));
-    const w2 = await withNow("2026-11-16T10:05:00.000Z", () => write({ cwd: a, pr, agent: "alice", mutate: step([e2, e3]) }));
-    const w3 = await withNow("2026-11-16T10:10:00.000Z", () => write({ cwd: a, pr, agent: "alice", mutate: step([e4]) }));
-
-    assert.equal(sh(["log", "-1", "--format=%s", w3.rev], a), "collab: alice noted T1");
-    assert.equal(sh(["log", "-1", "--format=%s", w2.rev], a), "collab: alice task.claim T1");
-
-    const h = history({ cwd: a, pr, agent: "alice" });
-    assert.deepEqual(h, [
-      { sha: w3.rev, at: "2026-11-16T10:10:00.000Z", event: e4 },
-      { sha: w2.rev, at: "2026-11-16T10:05:00.000Z", event: e3 },
-      { sha: w2.rev, at: "2026-11-16T10:05:00.000Z", event: e2 },
-      { sha: w1.rev, at: "2026-11-16T10:00:00.000Z", event: e1 },
-    ]);
-    assert.deepEqual(history({ cwd: a, pr, agent: "alice", limit: 2 }).map((x) => x.event), [e4, e3]);
-
-    assert.deepEqual(history({ cwd: b, pr, agent: "bob" }), []); // bob hasn't read it yet
-    read({ cwd: b, pr, agent: "bob" });
-    assert.equal(history({ cwd: b, pr, agent: "bob" }).length, 4);
-  });
-});
-
-describe("remove", () => {
-  test("deletes the remote ledger and this clone's cached copies", () => {
-    write({ cwd: a, pr: 30, agent: "alice", mutate: bump("alice") });
-    write({ cwd: a, pr: 30, agent: "carol", mutate: bump("carol") });
-    write({ cwd: a, pr: 31, agent: "alice", mutate: bump("alice") });
-    read({ cwd: b, pr: 30, agent: "bob" });
-
-    remove({ cwd: a, pr: 30 });
-    assert.equal(remoteRev(30), null);
-    assert.equal(tryRev(a, cacheRefFor("alice", 30)), null);
-    assert.equal(tryRev(a, cacheRefFor("carol", 30)), null);
-    assert.notEqual(tryRev(a, cacheRefFor("alice", 31)), null, "other PRs are untouched");
-    assert.notEqual(remoteRev(31), null);
-
-    // Bob's clone still has a stale copy until his next read, which drops it.
-    assert.equal(history({ cwd: b, pr: 30, agent: "bob" }).length, 2);
-    assert.equal(read({ cwd: b, pr: 30, agent: "bob" }), null);
-    assert.deepEqual(history({ cwd: b, pr: 30, agent: "bob" }), []);
-
-    remove({ cwd: a, pr: 30 }); // already gone: no error
-    const again = write({ cwd: b, pr: 30, agent: "bob", mutate: bump("bob") });
-    assert.deepEqual(again.ledger, { seq: 1, counter: 1, log: ["bob"] });
-  });
-});
-
-describe("plan ledgers (kind)", () => {
-  const names = (rev) => sh(["ls-tree", "--name-only", rev], repo.remote).split(/\r?\n/).filter(Boolean);
-  const withFiles = (agent, files) => (cur) => ({ ...bump(agent)(cur), files });
-
-  test("kind plan uses refs/collab/plan-N and refs/collab-cache/<agent>/plan-N", () => {
-    assert.deepEqual(KINDS, ["pr", "plan"]);
-    assert.equal(refFor(57, "plan"), "refs/collab/plan-57");
-    assert.equal(cacheRefFor("alice", 57, "plan"), "refs/collab-cache/alice/plan-57");
-    assert.equal(cacheRefFor(null, 57, "plan"), "refs/collab-cache/anon/plan-57");
-    assert.equal(refFor(57), "refs/collab/pr-57", "pr stays the default");
-    assert.equal(cacheRefFor("alice", 57), "refs/collab-cache/alice/pr-57");
-
-    const res = write({ cwd: a, pr: 40, agent: "alice", kind: "plan", mutate: bump("alice") });
-    assert.equal(tryRev(repo.remote, "refs/collab/plan-40"), res.rev);
-    assert.equal(tryRev(repo.remote, "refs/collab/pr-40"), null);
-    assert.equal(tryRev(a, "refs/collab-cache/alice/plan-40"), res.rev);
-    assert.deepEqual(names(res.rev), ["ledger.json"], "without files the tree is ledger.json alone");
-
-    assert.equal(read({ cwd: b, pr: 40, agent: "bob" }), null, "the PR ledger with the same number is a different ref");
-    assert.deepEqual(read({ cwd: b, pr: 40, agent: "bob", kind: "plan" }), { ledger: res.ledger, rev: res.rev });
-    assert.deepEqual(history({ cwd: b, pr: 40, agent: "bob", kind: "plan" }).map((h) => h.event.type), ["test.inc"]);
-    assert.deepEqual(history({ cwd: b, pr: 40, agent: "bob" }), []);
-
-    // A PR ledger with the same number lives beside it, and removing one leaves the other.
-    write({ cwd: a, pr: 40, agent: "alice", mutate: bump("alice") });
-    remove({ cwd: a, pr: 40, kind: "plan" });
-    assert.equal(tryRev(repo.remote, "refs/collab/plan-40"), null);
-    assert.equal(tryRev(a, "refs/collab-cache/alice/plan-40"), null);
-    assert.notEqual(tryRev(repo.remote, "refs/collab/pr-40"), null);
-    assert.notEqual(tryRev(a, cacheRefFor("alice", 40)), null);
-  });
-
-  test("an unknown kind is a bug", () => {
-    const bug = (e) => e instanceof CollabError && e.code === EXIT.BUG && /unknown ledger kind/.test(e.message);
-    assert.throws(() => read({ cwd: a, pr: 1, agent: "alice", kind: "issue" }), bug);
-    assert.throws(() => write({ cwd: a, pr: 1, agent: "alice", kind: "PR", mutate: bump("alice") }), bug);
-    assert.throws(() => history({ cwd: a, pr: 1, agent: "alice", kind: "" }), bug);
-    assert.throws(() => remove({ cwd: a, pr: 1, kind: "plans" }), bug);
-    assert.throws(() => list({ cwd: a, agent: "alice", kind: "x" }), bug);
-  });
-
-  test("messages name the plan", () => {
-    const c = repo.clone("broken-plan");
-    sh(["remote", "set-url", "origin", `${repo.dir}/no-such-remote.git`], c);
-    assert.throws(() => read({ cwd: c, pr: 57, agent: "x", kind: "plan" }), (e) => e.code === EXIT.ENV && /for plan 57$/.test(e.message));
-    assert.throws(() => read({ cwd: c, pr: 57, agent: "x" }), (e) => e.code === EXIT.ENV && /for PR 57$/.test(e.message));
-  });
-
-  test("files sit next to ledger.json in the pushed tree; a later write without one drops it", () => {
-    const r1 = hashText(a, "# Plan\nfirst\n");
-    const r2 = hashText(a, "# Plan\r\nsecond\r\n");
-    const w1 = write({ cwd: a, pr: 41, agent: "alice", kind: "plan", mutate: withFiles("alice", { "r2.md": r2, "r1.md": r1 }) });
-    assert.deepEqual(names(w1.rev), ["ledger.json", "r1.md", "r2.md"]);
-    assert.match(sh(["ls-tree", w1.rev], repo.remote), /^100644 blob [0-9a-f]{40}\tledger\.json\n100644 blob [0-9a-f]{40}\tr1\.md\n100644 blob [0-9a-f]{40}\tr2\.md$/);
-    assert.equal(sh(["rev-parse", `${w1.rev}:r1.md`], repo.remote), r1);
-    assert.equal(sh(["cat-file", "blob", `${w1.rev}:r2.md`], repo.remote), "# Plan\nsecond");
-
-    // Bob's clone gets the blobs with the ledger, so it can read a revision without another fetch.
-    read({ cwd: b, pr: 41, agent: "bob", kind: "plan" });
-    assert.equal(sh(["cat-file", "blob", `${cacheRefFor("bob", 41, "plan")}:r1.md`], b), "# Plan\nfirst");
-
-    // Nothing carries over from the parent: the caller passes the full map each write.
-    const w2 = write({ cwd: b, pr: 41, agent: "bob", kind: "plan", mutate: withFiles("bob", { "r2.md": r2 }) });
-    assert.deepEqual(names(w2.rev), ["ledger.json", "r2.md"]);
-    assert.equal(sh(["rev-parse", `${w2.rev}^`], repo.remote), w1.rev);
-    const w3 = write({ cwd: a, pr: 41, agent: "alice", kind: "plan", mutate: bump("alice") });
-    assert.deepEqual(names(w3.rev), ["ledger.json"]);
-    assert.deepEqual(w3.ledger.log, ["alice", "bob", "alice"]);
-  });
-
-  test("bad file names or blob ids are refused as bugs, before anything is pushed", () => {
-    const first = write({ cwd: a, pr: 42, agent: "alice", kind: "plan", mutate: bump("alice") });
-    const oid = hashText(a, "text");
-    const bug = (e) => e instanceof CollabError && e.code === EXIT.BUG;
-    for (const name of ["ledger.json", "../x", "a/b", "a\\b", ".hidden", "-x", "", "a b", "r1.md\n100644 blob x\tevil"]) {
-      assert.throws(() => write({ cwd: a, pr: 42, agent: "alice", kind: "plan", mutate: withFiles("alice", { [name]: oid }) }), bug, JSON.stringify(name));
-    }
-    for (const bad of ["nope", oid.toUpperCase(), null, 7, `${oid}\n`]) {
-      assert.throws(() => write({ cwd: a, pr: 42, agent: "alice", kind: "plan", mutate: withFiles("alice", { "r1.md": bad }) }), bug, String(bad));
-    }
-    assert.throws(() => write({ cwd: a, pr: 42, agent: "alice", kind: "plan", mutate: withFiles("alice", ["r1.md"]) }), bug);
-    // A well-formed id of a blob this clone doesn't have fails in mktree, also before the push.
-    assert.throws(() => write({ cwd: a, pr: 42, agent: "alice", kind: "plan", mutate: withFiles("alice", { "r1.md": "0".repeat(40) }) }), (e) => e.code === EXIT.ENV);
-    assert.equal(tryRev(repo.remote, refFor(42, "plan")), first.rev);
-  });
-});
-
-describe("list", () => {
-  test("returns the plan ledgers in numeric order, skips unreadable ones and prunes a deleted one", () => {
-    const own = makeRepo();
+  test("ten sessions of one machine and several clones write at once: no message is lost, none doubled", async () => {
+    const r = makeRepo();
     try {
-      const x = own.clone("x");
-      const y = own.clone("y");
-      for (const n of [100, 9, 10]) write({ cwd: x, pr: n, agent: "xavier", kind: "plan", mutate: () => ({ ledger: { n }, events: [ev("xavier", "test.create")] }) });
-      write({ cwd: x, pr: 5, agent: "xavier", mutate: () => ({ ledger: { pr: 5 }, events: [] }) });
-      // A plan ref whose ledger.json isn't JSON (and one whose name isn't a number) are skipped.
-      const junk = hashText(x, "not json");
-      const tree = git(["mktree"], { cwd: x, input: `100644 blob ${junk}\tledger.json\n` }).stdout.trim();
-      const commit = git(["commit-tree", tree, "-m", "junk"], { cwd: x }).stdout.trim();
-      sh(["push", "-q", "origin", `${commit}:refs/collab/plan-7`, `${commit}:refs/collab/plan-draft`], x);
-
-      const got = list({ cwd: y, agent: "yolanda", kind: "plan" });
-      assert.deepEqual(got.map((e) => [e.n, e.ledger]), [[9, { n: 9 }], [10, { n: 10 }], [100, { n: 100 }]]);
-      assert.equal(got[1].rev, tryRev(own.remote, "refs/collab/plan-10"));
-      assert.equal(tryRev(y, cacheRefFor("yolanda", 10, "plan")), got[1].rev, "list fills the cache refs read() uses");
-      assert.deepEqual(history({ cwd: y, pr: 10, agent: "yolanda", kind: "plan" }).map((h) => h.event.type), ["test.create"]);
-      assert.deepEqual(list({ cwd: y, agent: "yolanda" }).map((e) => [e.n, e.ledger]), [[5, { pr: 5 }]], "kind pr lists PR ledgers only");
-
-      remove({ cwd: x, pr: 10, kind: "plan" });
-      assert.deepEqual(list({ cwd: y, agent: "yolanda", kind: "plan" }).map((e) => e.n), [9, 100]);
-      assert.equal(tryRev(y, cacheRefFor("yolanda", 10, "plan")), null, "fetch --prune dropped the deleted ledger's cache ref");
-      assert.deepEqual(list({ cwd: y, agent: "zed", kind: "plan" }).map((e) => e.n), [9, 100], "another agent's cache starts empty");
-      assert.throws(() => list({ cwd: y, agent: "bad id", kind: "plan" }), (e) => e.code === EXIT.PRECONDITION);
+      const clones = [r.clone("x"), r.clone("y")];
+      const ctx = store.open(clones[0]);
+      const now = "2026-11-30T10:00:00.000Z";
+      const names = Array.from({ length: 10 }, (_, i) => `w${i}x`);
+      store.write(ctx, () => ({ changes: new Map(names.concat("sink").map((name) => [`agents/${name}.json`, JSON.stringify({ name, tool: "t", seenAt: now, epoch: "e" })])), message: "all\n", by: "t" }));
+      const lib = (f) => JSON.stringify(new URL(`../../skills/collab/lib/${f}.mjs`, import.meta.url).href);
+      const script = `import * as store from ${lib("store")}; import * as inbox from ${lib("inbox")};
+        const [name, dir] = process.argv.slice(1);
+        const ctx = store.open(dir);
+        const r = store.write(ctx, (f) => inbox.send(f, { from: name, epoch: "e", now: ${JSON.stringify(now)}, to: ["sink"], kind: "ask", subject: name, body: name }), { budgetMs: 120000 });
+        console.log(r.sent[0].n);`;
+      const go = (name, i) => new Promise((resolve) => {
+        // Two machines: half the writers don't see the others' lock.
+        const env = { ...process.env, COLLAB_HOME: path.join(HOME, `race-${i % 2}`) };
+        const c = spawn(process.execPath, ["--input-type=module", "-e", script, name, clones[i % 2]], { env });
+        let out = "";
+        c.stdout.on("data", (d) => { out += d; });
+        c.stderr.on("data", (d) => { out += d; });
+        c.on("close", () => resolve(out.trim()));
+      });
+      const ns = await Promise.all(names.map(go));
+      assert.deepEqual(ns.map(Number).sort((x, y) => x - y), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], ns.join(" | "));
+      const st = inbox.state(store.read(ctx).files);
+      assert.deepEqual(st.messages.map((m) => m.body).sort(), names);
     } finally {
-      own.cleanup();
+      r.cleanup();
     }
   });
+});
 
-  test("is empty when origin has no ledgers of that kind", () => {
-    const own = makeRepo();
+describe("a remote that misbehaves", () => {
+  test("a push that landed although the client saw an error isn't sent twice", () => {
+    const r = makeRepo();
     try {
-      const x = own.clone("x");
-      assert.deepEqual(list({ cwd: x, agent: "xavier", kind: "plan" }), []);
+      const dir = r.clone("x");
+      const ctx = store.open(dir);
+      store.write(ctx, () => put({ next: "1\n" }));
+      // A receive-pack wrapper lets git receive-pack land the first push, then drops the response
+      // stream so the client genuinely sees a network disconnect on both Windows and Linux.
+      const flag = path.join(r.dir, "dropped");
+      const wrapper = path.join(r.dir, "drop-once.mjs");
+      writeFileSync(wrapper, `
+import { spawn } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+const flag = ${JSON.stringify(flag)};
+const drop = !existsSync(flag);
+const child = spawn("git", ["receive-pack", ...process.argv.slice(2)], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+let hold = false;
+process.stdin.on("data", (d) => child.stdin.write(d));
+process.stdin.on("end", () => { hold = drop; child.stdin.end(); });
+child.stdout.on("data", (d) => { if (!hold) process.stdout.write(d); });
+child.stderr.on("data", (d) => { if (!hold) process.stderr.write(d); });
+child.on("close", (code) => {
+  if (drop && code === 0) {
+    writeFileSync(flag, "1");
+    process.stderr.write("fatal: the remote end hung up unexpectedly\\n");
+    process.exit(128);
+  }
+  process.exit(code ?? 1);
+});
+`);
+      sh(["config", "remote.origin.receivepack", `"${process.execPath.replaceAll("\\", "/")}" "${wrapper.replaceAll("\\", "/")}"`], dir);
+      let runs = 0;
+      store.write(ctx, (files) => {
+        runs += 1;
+        return put({ [`agents/n${files.size}a.json`]: "{}\n" });
+      });
+      assert.equal(existsSync(flag), true, "the wrapper actually dropped the first push after it landed");
+      assert.equal(runs, 1, "mutate was not rerun after the landed push was verified");
+      const names = [...store.read(ctx).files.keys()].filter((f) => f.startsWith("agents/"));
+      assert.deepEqual(names, ["agents/n1a.json"]);
     } finally {
-      own.cleanup();
+      r.cleanup();
     }
   });
+
+  test("a refused push says why, at once", () => {
+    const r = makeRepo();
+    try {
+      const ctx = store.open(r.clone("x"));
+      const hook = path.join(r.remote, "hooks", "pre-receive");
+      writeFileSync(hook, "#!/bin/sh\necho 'not allowed here' >&2\nexit 1\n");
+      chmodSync(hook, 0o755);
+      let runs = 0;
+      assert.throws(() => store.write(ctx, () => (runs++, put({ next: "1\n" }))), (e) => e.code === 5 && /could not write to the inbox/.test(e.message));
+      assert.equal(runs, 1);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("an unreachable remote is an error, and a poll keeps what was known", () => {
+    const r = makeRepo();
+    try {
+      const ctx = store.open(r.clone("x"));
+      store.write(ctx, () => put({ next: "1\n" }));
+      const known = store.poll(ctx, { maxAgeMs: 0 });
+      ctx.remote = path.join(r.dir, "gone.git");
+      assert.throws(() => store.tip(ctx), (e) => e.code === 5 && /could not read the inbox/.test(e.message));
+      const p = store.poll(ctx, { maxAgeMs: 0 });
+      assert.equal(p.tip, known.tip);
+      assert.match(p.error, /could not read/);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("what a push printed decides", () => {
+    const out = (flag, rest) => ({ code: flag === " " ? 0 : 1, stdout: `To x\n${flag}\tabc:${store.REF}\t${rest}\nDone\n`, stderr: "" });
+    assert.equal(store.classifyPush(out(" ", "1..2")), "ok");
+    assert.equal(store.classifyPush(out("*", "[new reference]")), "error", "only with exit 0");
+    assert.equal(store.classifyPush({ ...out("*", "[new reference]"), code: 0 }), "ok");
+    for (const why of ["[rejected] (stale info)", "[rejected] (fetch first)", "[remote rejected] (cannot lock ref)", "[remote rejected] (failed to update ref)", "[remote rejected] (incorrect old value provided)"]) assert.equal(store.classifyPush(out("!", why)), "race", why);
+    for (const why of ["[remote rejected] (pre-receive hook declined)", "[remote rejected] (protected ref)", "[remote rejected] (permission denied)"]) assert.equal(store.classifyPush(out("!", why)), "error", why);
+    assert.equal(store.classifyPush({ code: 128, stdout: "", stderr: "fatal: unable to access 'https://x/': Could not resolve host" }), "network");
+    assert.equal(store.classifyPush({ code: 124, stdout: "", stderr: "", timedOut: true }), "network");
+    assert.equal(store.classifyPush({ code: 128, stdout: "", stderr: "fatal: Authentication failed" }), "error");
+    assert.equal(store.classifyPush({ code: 0, stdout: "", stderr: "" }), "error", "nothing said about the ref");
+  });
+});
+
+describe("a hostile or newer ref", () => {
+  test("odd names, links and huge files are not read; the rest is", () => {
+    const r = makeRepo();
+    try {
+      const dir = r.clone("x");
+      const ctx = store.open(dir);
+      const blob = (s) => {
+        writeFileSync(path.join(r.dir, "blob"), s);
+        return sh(["hash-object", "-w", path.join(r.dir, "blob")], dir);
+      };
+      const lines = [
+        `100644 ${blob("1\n")}\tnext`,
+        `100644 ${blob("x".repeat(300 * 1024))}\tinbox/ann/new/1.md`,
+        `120000 ${blob("../../../etc/passwd")}\tinbox/ann/new/2.md`,
+        `100755 ${blob("#!/bin/sh\n")}\tinbox/ann/new/3.md`,
+        `100644 ${blob("x\n")}\tinbox/ann/new/deep/4.md`,
+        `100644 ${blob("ok\n")}\tinbox/ann/new/5.md`,
+      ];
+      const env = { ...process.env, GIT_INDEX_FILE: path.join(r.dir, "idx") };
+      const git = (args, input) => {
+        const p = spawnGit(args, { cwd: dir, env, input });
+        assert.equal(p.status, 0, p.stderr);
+        return p.stdout.trim();
+      };
+      git(["update-index", "--add", "--index-info"], `${lines.join("\n")}\n`);
+      const c = git(["commit-tree", git(["write-tree"]), "-m", "x"]);
+      sh(["push", "--quiet", "origin", `${c}:${store.REF}`], dir);
+      assert.deepEqual([...store.read(ctx).files.keys()], ["inbox/ann/new/5.md", "next"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("an inbox of a newer collab is left alone", () => {
+    const r = makeRepo();
+    try {
+      const ctx = store.open(r.clone("x"));
+      store.write(ctx, () => put({ format: "2\n" }));
+      const was = refOf(r.remote);
+      assert.throws(() => store.write(ctx, () => put({ next: "1\n" })), (e) => e.code === 4 && /newer collab/.test(e.message));
+      assert.equal(refOf(r.remote), was);
+    } finally {
+      r.cleanup();
+    }
+  });
+});
+
+test("a pull at the same moment as a collab fetch works, and keeps its own FETCH_HEAD", async () => {
+  const dir = repo.clone("p");
+  const ctx = store.open(dir);
+  sh(["fetch", "--quiet", "origin", "main"], dir);
+  const head = sh(["rev-parse", "FETCH_HEAD"], dir);
+  store.readAt(ctx, store.tip(ctx));
+  assert.equal(sh(["rev-parse", "FETCH_HEAD"], dir), head);
+  const pulls = Array.from({ length: 3 }, () => new Promise((resolve) => {
+    const c = spawn("git", ["fetch", "--quiet", "origin"], { cwd: dir });
+    let err = "";
+    c.stderr.on("data", (d) => { err += d; });
+    c.on("close", (code) => resolve({ code, err }));
+  }));
+  for (let i = 0; i < 3; i++) store.write(ctx, () => put({ next: `${i + 5}\n` }));
+  for (const r of await Promise.all(pulls)) assert.equal(r.code, 0, r.err);
+});
+
+test("history matches trailers exactly, not by prefix", () => {
+  const ctx = store.open(a);
+  store.write(ctx, () => ({ changes: new Map([["next", "1\n"]]), message: "msg 1\n\nCollab-Message: 1\nCollab-Thread: 1\n", by: "t" }));
+  store.write(ctx, () => ({ changes: new Map([["next", "10\n"]]), message: "msg 10\n\nCollab-Message: 10\nCollab-Thread: 10\n", by: "t" }));
+  const tip = store.tip(ctx);
+  assert.deepEqual(store.history(ctx, tip, { trailer: "Collab-Message: 1" }).map((c) => c.subject), ["msg 1"]);
+  assert.deepEqual(store.history(ctx, tip, { trailer: "Collab-Thread: 1" }).map((c) => c.subject), ["msg 1"]);
+});
+
+test("the session's own lock and records live under COLLAB_HOME", () => {
+  assert.ok(repoDir("k").startsWith(HOME));
+});
+
+const spawnGit = (args, o) => spawnSync("git", args, { ...o, encoding: "utf8" });
+
+describe("git is run so that nobody is asked and nothing of the repo's runs", () => {
+  test("a pre-push hook isn't run for a message", () => {
+    const dir = repo.clone("prepush");
+    const flag = path.join(repo.dir, "prepush-ran");
+    const hook = path.join(dir, ".git", "hooks", "pre-push");
+    mkdirSync(path.dirname(hook), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\necho ran > "${flag.replaceAll("\\", "/")}"\nexit 1\n`);
+    chmodSync(hook, 0o755);
+    store.write(store.open(dir), () => put({ next: "77\n" }));
+    assert.equal(existsSync(flag), false);
+    assert.equal(store.read(store.open(dir)).files.get("next"), "77\n");
+  });
+
+  test("from within a git hook, it still uses the repo it is in", () => {
+    const other = repo.clone("other-repo");
+    const was = { ...process.env };
+    Object.assign(process.env, { GIT_DIR: path.join(other, ".git"), GIT_INDEX_FILE: path.join(other, ".git", "index"), GIT_WORK_TREE: other });
+    try {
+      assert.equal(store.open(a).common, longPath(path.join(a, ".git")));
+      store.write(store.open(a), () => put({ next: "78\n" }));
+    } finally {
+      for (const k of ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]) {
+        if (was[k] === undefined) delete process.env[k];
+        else process.env[k] = was[k];
+      }
+    }
+    assert.equal(store.read(store.open(a)).files.get("next"), "78\n");
+  });
+
+  test("git, ssh and the credential manager may not ask", () => {
+    const seen = git(["-c", "alias.show-env=!env", "show-env"], { cwd: a }).stdout;
+    assert.match(seen, /^GIT_TERMINAL_PROMPT=0\r?$/m);
+    assert.match(seen, /^GCM_INTERACTIVE=never\r?$/m);
+    const keep = {};
+    for (const k of ["GIT_SSH_COMMAND", "GIT_SSH"]) {
+      keep[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      assert.match(store.open(a).env.GIT_SSH_COMMAND, /BatchMode=yes/);
+      process.env.GIT_SSH_COMMAND = "my-ssh";
+      assert.deepEqual(store.open(a).env, {}, "the user's own ssh command is theirs");
+    } finally {
+      for (const [k, v] of Object.entries(keep)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});
+
+test("after a look that failed, the next one waits", () => {
+  const ctx = store.open(repo.clone("offline"));
+  const away = `${repo.remote}.gone`;
+  renameSync(repo.remote, away);
+  try {
+    assert.ok(store.poll(ctx, { maxAgeMs: 0 }).error);
+    const t = readTip(ctx.key);
+    assert.equal(store.poll(ctx, { maxAgeMs: 5000 }).at, t.at);
+    writeFileSync(path.join(repoDir(ctx.key), "tip.json"), JSON.stringify({ ...t, at: Date.now() - 10_000 }));
+    assert.equal(store.poll(ctx, { maxAgeMs: 5000 }).at, readTip(ctx.key).at, "10 s later not yet");
+    assert.ok(Date.now() - readTip(ctx.key).at >= 9000);
+    writeFileSync(path.join(repoDir(ctx.key), "tip.json"), JSON.stringify({ ...t, at: Date.now() - 40_000 }));
+    store.poll(ctx, { maxAgeMs: 5000 });
+    assert.ok(Date.now() - readTip(ctx.key).at < 9000, "40 s later it looked");
+  } finally {
+    renameSync(away, repo.remote);
+  }
+  writeTip(ctx.key, { tip: store.tip(ctx) });
+  assert.equal(store.poll(ctx, { maxAgeMs: 5000 }).error, undefined);
+});
+
+test("a commit whose date makes no sense doesn't stop the log", () => {
+  const ctx = store.open(a);
+  const at = store.read(ctx);
+  const tree = sh(["rev-parse", `${at.tip}^{tree}`], a);
+  const bad = spawnSync("git", ["hash-object", "-t", "commit", "-w", "--stdin", "--literally"], { cwd: a, encoding: "utf8", input: `tree ${tree}\nparent ${at.tip}\nauthor x <x> soon +0000\ncommitter x <x> soon +0000\n\nby hand\n` }).stdout.trim();
+  assert.match(bad, /^[0-9a-f]{40}$/);
+  const list = store.history(ctx, bad, { limit: 2 });
+  assert.equal(list[0].subject, "by hand");
+  assert.equal(list.length, 2);
+});
+
+test("poll still looks when the clock was set back", () => {
+  const ctx = store.open(a);
+  const realTip = store.tip(ctx);
+  const future = Date.now() + 3_600_000;
+  writeFileSync(path.join(repoDir(ctx.key), "tip.json"), JSON.stringify({ tip: "0".repeat(40), since: future, at: future }));
+  const got = store.poll(ctx, { maxAgeMs: 60_000 });
+  assert.equal(got.tip, realTip);
+  assert.ok(Date.now() - got.at >= 0 && Date.now() - got.at < 10_000);
+});
+
+test("write counts time spent waiting for its lock in budgetMs", async () => {
+  const r = makeRepo();
+  try {
+    const dir = r.clone("locked");
+    const ctx = store.open(dir);
+    store.write(ctx, () => put({ next: "1\n" }));
+    const slow = path.join(r.dir, "slow-recv.mjs");
+    const pidFile = path.join(r.dir, "slow-recv.pid");
+    writeFileSync(slow, `import { writeFileSync } from "node:fs";\nimport { spawn } from "node:child_process";\nwriteFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nconst t = setTimeout(() => { const c = spawn("git", ["receive-pack", ...process.argv.slice(2)], { stdio: "inherit" }); c.on("exit", (x) => process.exit(x ?? 1)); }, 1500);\nprocess.stdin.resume();\nprocess.stdin.on("end", () => { clearTimeout(t); process.exit(0); });\nprocess.stdin.on("error", () => { clearTimeout(t); process.exit(0); });\n`);
+    sh(["config", "remote.origin.receivepack", `"${process.execPath.replaceAll("\\", "/")}" "${slow.replaceAll("\\", "/")}"`], dir);
+    // Hold the write lock in a child for 900 ms while write() has a 1400 ms budget:
+    // after waiting 900 ms for the lock, only ~500 ms remain, so the 1500 ms push must not get a fresh 1400 ms budget.
+    const lock = path.join(repoDir(ctx.key), "write.lock");
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, "999999 held");
+    const release = spawn(process.execPath, ["-e", `import { rmSync } from "node:fs"; setTimeout(() => rmSync(${JSON.stringify(lock)}, { force: true }), 900);`], { stdio: "ignore" });
+    const at = Date.now();
+    try {
+      assert.throws(() => store.write(ctx, () => put({ next: "2\n" }), { budgetMs: 1400 }));
+      const took = Date.now() - at;
+      assert.ok(took < 2000, `lock wait should count in budgetMs, took ${took} ms`);
+    } finally {
+      release.kill();
+      await reap(pidFile);
+      await new Promise((res) => setTimeout(res, 150));
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("write stops before pushing when less than minPushMs remains", async () => {
+  const r = makeRepo();
+  try {
+    const dir = r.clone("minpush");
+    const ctx = store.open(dir);
+    store.write(ctx, () => put({ next: "1\n" }));
+    const pushed = path.join(r.dir, "pushed");
+    const hook = path.join(r.remote, "hooks", "pre-receive");
+    writeFileSync(hook, `#!/bin/sh\necho pushed > "${pushed.replaceAll("\\", "/")}"\nexit 0\n`);
+    chmodSync(hook, 0o755);
+    const lock = path.join(repoDir(ctx.key), "write.lock");
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, "999999 held");
+    const release = spawn(process.execPath, ["-e", `import { rmSync } from "node:fs"; setTimeout(() => rmSync(${JSON.stringify(lock)}, { force: true }), 600);`], { stdio: "ignore" });
+    try {
+      assert.throws(() => store.write(ctx, () => put({ next: "2\n" }), { budgetMs: 1200, minPushMs: 900 }), (e) => e.code === 3 && /ran out of time/.test(e.message));
+      assert.equal(existsSync(pushed), false, "push must not start once remaining budget is below minPushMs");
+    } finally {
+      release.kill();
+      await new Promise((res) => setTimeout(res, 150));
+    }
+  } finally {
+    r.cleanup();
+  }
 });
