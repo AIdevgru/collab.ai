@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { SKILL, install, linkTarget, uninstall } from "../../scripts/install.mjs";
+import { SKILL, SKILLS_DIR, antigravitySkillsPath, install, linkTarget, uninstall } from "../../scripts/install.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const INSTALL_CLI = path.join(REPO, "scripts", "install.mjs");
@@ -21,16 +21,18 @@ const same = (a, b) => realpathSync(a).toLowerCase() === realpathSync(b).toLower
 
 // Every link under home is removed before the recursive rm, so a junction can never take SKILL with it.
 function cleanup(home) {
-  for (const rel of [".claude/skills/collab", ".codex/skills/collab", ".gemini/skills/collab", ".collab/skill"]) {
+  for (const rel of [".claude/skills/collab", ".codex/skills/collab", ".gemini/skills/collab", ".gemini/config/skills/collab", ".collab/skill"]) {
     const p = path.join(home, rel);
     if (isLink(p)) unlinkSync(p);
   }
   rmSync(home, { recursive: true, force: true });
 }
 
-function withHome(fn, { codex = true } = {}) {
+function withHome(fn, { codex = true, gemini = false, antigravity = false } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), "collab-install-"));
   if (codex) mkdirSync(path.join(home, ".codex"));
+  if (gemini || antigravity) mkdirSync(path.join(home, ".gemini"));
+  if (antigravity) mkdirSync(path.join(home, ".gemini", typeof antigravity === "string" ? antigravity : "config"));
   try {
     return fn(home);
   } finally {
@@ -58,6 +60,139 @@ describe("install", () => {
         assert.ok(same(d, SKILL));
       }
     }));
+
+  test("with ~/.gemini links Gemini CLI, and with Antigravity also links ~/.gemini/config/skills/collab and writes skills.json", () => {
+    withHome(
+      (home) => {
+        const r = install({ home });
+        assert.equal(r.ok, true);
+        const geminiSkill = path.join(home, ".gemini", "skills", "collab");
+        assert.ok(isLink(geminiSkill), "gemini skill is a link");
+        assert.ok(same(geminiSkill, SKILL));
+        assert.equal(existsSync(path.join(home, ".gemini", "config")), false);
+        assert.equal(r.manifest.links.length, 4);
+      },
+      { gemini: true },
+    );
+    for (const marker of ["config", "antigravity", "antigravity-cli"]) {
+      withHome(
+        (home) => {
+          const r = install({ home });
+          assert.equal(r.ok, true);
+          const geminiSkill = path.join(home, ".gemini", "skills", "collab");
+          const agySkill = path.join(home, ".gemini", "config", "skills", "collab");
+          const skillsJson = path.join(home, ".gemini", "config", "skills.json");
+          assert.ok(isLink(geminiSkill), `${marker}: gemini skill is a link`);
+          assert.ok(isLink(agySkill), `${marker}: antigravity skill is a link`);
+          assert.ok(same(geminiSkill, SKILL));
+          assert.ok(same(agySkill, SKILL));
+          assert.equal(r.manifest.links.length, 5);
+          assert.deepEqual(JSON.parse(readFileSync(skillsJson, "utf8")), {
+            entries: [{ path: antigravitySkillsPath(SKILLS_DIR, home) }],
+          });
+          // Re-running is idempotent and keeps created: true
+          const r2 = install({ home });
+          assert.ok(r2.actions.includes(`already registered: ${skillsJson}`));
+          assert.equal(JSON.parse(readFileSync(skillsJson, "utf8")).entries.length, 1);
+          uninstall({ home });
+          assert.equal(lstatOrNull(geminiSkill), null);
+          assert.equal(lstatOrNull(agySkill), null);
+          assert.equal(existsSync(skillsJson), false);
+        },
+        { antigravity: marker },
+      );
+    }
+  });
+
+  test("Antigravity skills.json merges with existing config, preserves user entries on uninstall, and leaves invalid JSON alone", () => {
+    withHome(
+      (home) => {
+        const skillsJson = path.join(home, ".gemini", "config", "skills.json");
+        const existing = {
+          inherits: [{ path: "~/shared/skills.json" }],
+          entries: [{ path: "~/my-skills" }],
+        };
+        writeFileSync(skillsJson, JSON.stringify(existing, null, 2) + "\n");
+        const r = install({ home });
+        assert.equal(r.ok, true);
+        assert.deepEqual(JSON.parse(readFileSync(skillsJson, "utf8")), {
+          inherits: [{ path: "~/shared/skills.json" }],
+          entries: [{ path: "~/my-skills" }, { path: antigravitySkillsPath(SKILLS_DIR, home) }],
+        });
+        uninstall({ home });
+        assert.deepEqual(JSON.parse(readFileSync(skillsJson, "utf8")), existing);
+      },
+      { antigravity: "config" },
+    );
+
+    // User adds another entry after a fresh install: uninstall keeps their entry
+    withHome(
+      (home) => {
+        const skillsJson = path.join(home, ".gemini", "config", "skills.json");
+        install({ home });
+        const doc = JSON.parse(readFileSync(skillsJson, "utf8"));
+        doc.entries.push({ path: "~/later-skills" });
+        writeFileSync(skillsJson, JSON.stringify(doc, null, 2) + "\n");
+        uninstall({ home });
+        assert.deepEqual(JSON.parse(readFileSync(skillsJson, "utf8")), {
+          entries: [{ path: "~/later-skills" }],
+        });
+      },
+      { antigravity: "config" },
+    );
+
+    // Unparseable skills.json is left untouched with a note
+    withHome(
+      (home) => {
+        const skillsJson = path.join(home, ".gemini", "config", "skills.json");
+        writeFileSync(skillsJson, "{ // user comment\n}\n");
+        const r = install({ home });
+        assert.equal(r.ok, true);
+        assert.equal(readFileSync(skillsJson, "utf8"), "{ // user comment\n}\n");
+        assert.ok(r.notes.some((n) => n.includes("skills.json") && n.includes("by hand")));
+      },
+      { antigravity: "config" },
+    );
+
+    // --copy does not create skills.json and cleans up an earlier link-mode entry
+    withHome(
+      (home) => {
+        const skillsJson = path.join(home, ".gemini", "config", "skills.json");
+        install({ home, copy: true });
+        assert.equal(existsSync(skillsJson), false);
+        install({ home });
+        assert.equal(existsSync(skillsJson), true);
+        install({ home, copy: true });
+        assert.equal(existsSync(skillsJson), false);
+      },
+      { antigravity: "config" },
+    );
+
+    // --dry-run does not create skills.json
+    withHome(
+      (home) => {
+        const skillsJson = path.join(home, ".gemini", "config", "skills.json");
+        const r = install({ home, dryRun: true });
+        assert.equal(existsSync(skillsJson), false);
+        assert.ok(r.actions.some((a) => a.startsWith("[dry run] would register") && a.includes("skills.json")));
+      },
+      { antigravity: "config" },
+    );
+  });
+
+  test("antigravitySkillsPath uses ~/... when inside home and forward slashes otherwise", () => {
+    const fakeHome = mkdtempSync(path.join(tmpdir(), "collab-agy-home-"));
+    try {
+      const inner = path.join(fakeHome, "Projects", "collab.ai", "skills");
+      mkdirSync(inner, { recursive: true });
+      assert.equal(antigravitySkillsPath(inner, fakeHome), "~/Projects/collab.ai/skills");
+      const outer = antigravitySkillsPath(SKILLS_DIR, fakeHome);
+      assert.equal(outer.includes("\\"), false);
+      assert.equal(outer.startsWith("~/"), false);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 
   test("without ~/.codex only two links and a skip message", () =>
     withHome(
@@ -246,13 +381,17 @@ describe("uninstall", () => {
       const outside = mkdtempSync(path.join(tmpdir(), "collab-outside-"));
       try {
         writeFileSync(path.join(outside, "x.txt"), "x");
+        const outsideSkills = path.join(outside, "skills.json");
+        writeFileSync(outsideSkills, JSON.stringify({ entries: [{ path: antigravitySkillsPath(SKILLS_DIR, home) }] }));
         const mp = path.join(home, ".collab", "install.json");
         const m = JSON.parse(readFileSync(mp, "utf8"));
         m.files.push(path.join(outside, "x.txt"));
         m.links.push({ dest: outside, src: SKILL, kind: "copy" });
+        m.antigravitySkills = { file: outsideSkills, path: antigravitySkillsPath(SKILLS_DIR, home), created: true };
         writeFileSync(mp, JSON.stringify(m));
         uninstall({ home });
         assert.ok(existsSync(path.join(outside, "x.txt")));
+        assert.ok(existsSync(outsideSkills));
       } finally {
         rmSync(outside, { recursive: true, force: true });
       }

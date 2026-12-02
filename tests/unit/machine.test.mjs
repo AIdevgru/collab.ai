@@ -250,3 +250,10 @@ test("opencode's session is known from its own variable and from collab's, as on
   assert.deepEqual(envSessions({ OPENCODE_SESSION_ID: "ses_1" }), [{ tool: "opencode", id: "opencode-ses_1" }]);
   assert.deepEqual(envSessions({ COLLAB_OPENCODE_SESSION: "ses_2", OPENCODE_SESSION_ID: "ses_1" }), [{ tool: "opencode", id: "opencode-ses_2" }]);
 });
+
+test("Antigravity is detected as gemini with its conversation id as session", () => {
+  assert.deepEqual(envSessions({ ANTIGRAVITY_CONVERSATION_ID: "conv-123" }), [{ tool: "gemini", id: "gemini-conv-123" }]);
+  assert.deepEqual(m.envTools({ ANTIGRAVITY_AGENT: "1" }), ["gemini"]);
+  assert.deepEqual(m.envTools({ ANTIGRAVITY_CONVERSATION_ID: "conv-123", ANTIGRAVITY_AGENT: "1" }), ["gemini"]);
+  assert.equal(m.isAgentEnv({ ANTIGRAVITY_AGENT: "1" }), true);
+});
