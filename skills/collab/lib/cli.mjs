@@ -18,6 +18,15 @@ import * as store from "./store.mjs";
 import { VERSION } from "./version.mjs";
 
 const CLI_ROOM = 24_000; // tools cut a command's output at about 30,000 characters
+// How messages reach an idle session of each tool that has a between-turns hook. A tool without one
+// hears nothing while it is idle, unless its agent waits.
+const IDLE = {
+  claude: "Messages reach you by themselves, also while you are idle.",
+  opencode: "Messages reach you by themselves, also while you are idle.",
+  codex: "Messages reach you by themselves, also while you are idle: a listener starts a turn for them with codex queue.",
+  gemini: "Messages reach you by themselves: when a turn ends, the hook keeps it open and listens, which costs nothing. Tell your user once: Gemini CLI shows the turn as running while it listens, Esc stops it, and then they can type as usual.",
+};
+const keepListening = (rec) => `Nothing wakes you while you are idle: when you have nothing else to do, keep listening with ${command(rec)} wait --for 9m, and run it again each time it ends without a message.`;
 
 const HELP = `collab ${VERSION}: an inbox for every agent that works on this repo, kept in its git remote.
 
@@ -276,11 +285,13 @@ const COMMANDS = {
     if (isPublic) out.push("This repo is public: anyone can read the messages. Write nothing in them that isn't for everyone.");
     if (HOOK_TOOLS.includes(tool)) {
       const h = installHooks(tool, { env: io.env, force: true });
-      if (h.status === "present") out.push(tool === "codex" && !rec.hookAt ? "Between-turns hook: in place. Codex runs it only once you have trusted it: if its user hasn't yet, /hooks shows it." : "Between-turns hook: in place. Messages reach you by themselves.");
-      else if (h.status === "installed") out.push(`Between-turns hook: installed in ${h.file}. ${AFTER[tool]}`);
+      const trust = tool === "codex" && !rec.hookAt ? " Codex runs it only once you have trusted it: if its user hasn't yet, /hooks shows it." : "";
+      if (h.status === "present") out.push(`Between-turns hook: in place.${trust} ${IDLE[tool]}`);
+      else if (h.status === "installed") out.push(`Between-turns hook: installed in ${h.file}. ${AFTER[tool]} ${IDLE[tool]}`);
+      else if (h.status === "updated") out.push(`Between-turns hook: updated in ${h.file}, so that its listener waits for as long as the session lives. ${AFTER[tool]} ${IDLE[tool]}`);
       else out.push(`Between-turns hook: NOT installed (${h.file}: ${h.why}). Tell your user to add this there:\n${manual(tool)}`);
     } else if (tool !== "human") {
-      out.push(`There is no between-turns hook for this tool. Check after every turn: ${command(rec)} inbox`);
+      out.push(`There is no between-turns hook for this tool. Check after every turn: ${command(rec)} inbox. ${keepListening(rec)}`);
     }
     io.out(out.join("\n"));
     if (r.inbox.length) showInbox(ctx, rec, io);
@@ -364,6 +375,8 @@ const COMMANDS = {
     const FAIL_MS = 30_000;
     const LOOK_MIN_MS = 3000;
     const elapsed = (at) => { const d = Date.now() - at; return d < 0 ? Infinity : d; };
+    const started = Date.now();
+    let quiet = false; // it ended without a message
     const end = Date.now() + forMs;
     const rem = () => Math.max(0, end - Date.now());
     let said = Date.now();
@@ -474,7 +487,8 @@ const COMMANDS = {
           const hasWaiting = human ? waiting.length > 0 : waiting.some(inbox.wakes);
           if (lastError) fail(EXIT.ENV, `could not check the inbox: ${lastError}`);
           if (hasWaiting || recoverBusy) fail(EXIT.ENV, "could not take delivery of waiting messages; run collab inbox");
-          return void io.out(`No message in ${flags.for ?? "9m"}.`);
+          quiet = true;
+          return void io.out(`No message in ${flags.for ?? "9m"}.${human || IDLE[rec.tool] ? "" : `\nTo keep listening, run it again: ${command(rec)} wait --for 9m`}`);
         }
         if (Date.now() - said > io.sayMs) {
           said = Date.now();
@@ -483,7 +497,10 @@ const COMMANDS = {
         await new Promise((res) => setTimeout(res, Math.min(1000, Math.max(50, end - Date.now()))));
       }
     } finally {
-      if (!human) bestEffort(() => updateRecord(rec.key, rec.name, (r) => { r.budget ??= freshBudget(r.limit); r.budget.wakes -= 1; }));
+      // A wake-up is what woke the agent. A long wait that ended quietly woke nobody, so listening for
+      // hours costs nothing; a short one still counts, so an agent that polls fast still runs out.
+      const free = quiet && Date.now() - started >= io.quietWaitMs;
+      if (!human && !free) bestEffort(() => updateRecord(rec.key, rec.name, (r) => { r.budget ??= freshBudget(r.limit); r.budget.wakes -= 1; }));
     }
   },
 
@@ -669,7 +686,7 @@ function hooksCommand({ pos, flags }, io) {
   let bad = 0;
   for (const tool of tools) {
     const r = what === "status" ? hooksStatus(tool, { env: io.env }) : what === "install" ? installHooks(tool, { env: io.env, force: which !== "all" }) : uninstallHooks(tool, { env: io.env });
-    const text = { present: "in place", installed: `installed. ${AFTER[tool]}`, missing: "not installed", removed: "removed", "no tool": "not used on this machine", unreadable: `left alone (${r.why})` }[r.status];
+    const text = { present: "in place", installed: `installed. ${AFTER[tool]}`, updated: `updated: its listener now waits for as long as the session lives. ${AFTER[tool]}`, missing: "not installed", outdated: `in place, but its listener stops too soon: ${command(null)} hooks install ${tool}`, removed: "removed", "no tool": "not used on this machine", unreadable: `left alone (${r.why})` }[r.status];
     io.out(`${toolName(tool)}: ${text}${r.file && r.status !== "no tool" ? `   ${r.file}` : ""}`);
     if (r.status === "unreadable") {
       bad = EXIT.ENV;
@@ -687,6 +704,7 @@ export async function main(argv, over = {}) {
     env: process.env,
     stdin: () => readFileSync(0, "utf8"),
     sayMs: 60_000, // how often wait says that it is still waiting
+    quietWaitMs: 5 * 60_000, // a wait at least this long that ends without a message costs no wake-up
     tty: Boolean(process.stdout.isTTY), // status --watch clears the screen only in a terminal
     out: (s) => { if (s) process.stdout.write(`${s}\n`); },
     err: (s) => process.stderr.write(`${s}\n`),

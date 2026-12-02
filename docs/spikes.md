@@ -51,6 +51,23 @@ A peer joins in a second clone, the tool's model is told to join, the peer sends
 | opencode 1.19 | passed: woken while idle, read the inbox, answered; also verified first-time flow (join with no plugin installed -> restart with `--continue` in the same home -> `--as` inbox binds `session` and `env: true` -> `reply` works without `--as`) |
 | opencode 2.4.3 | passed: `OPENCODE_SESSION_ID` bound the session directly (`--as` unnecessary), woken while idle via `experimental.idle`, read the inbox, answered |
 
+## Listening that doesn't end (2026-12-02, Windows 11)
+
+Every tool ran in its own home folder against a mock model on localhost. Codex was driven through `codex app-server`, the server its desktop app runs, with both the 0.154 CLI and the desktop app's own `codex.exe` 0.171.
+
+| # | Check | Result |
+|---|---|---|
+| L1 | Codex: a `Stop` hook that holds for 700 s, with a timeout of 1500 s | The turn went on after 700 s with the hook's reason. Codex honours a timeout above its 600 s default. |
+| L2 | Codex: `codex queue --thread <id> --message <text>` from another process while the session is idle | The server saw it within about 7 s and started a turn with the text as the prompt, by itself, in 0.154 and in 0.171. `thread/queue/add` does the same. |
+| L3 | Codex: `turn/interrupt` (Esc) while a `Stop` hook holds | The turn ended as `interrupted` in 136 ms, and the hook was killed. |
+| L4 | Codex: five `Stop` blocks in a row | Each continued the turn (six model requests). There is no limit, and `stop_hook_active` doesn't stop it. |
+| L5 | Codex: a message queued while a `Stop` hook holds | A hook that watches the queue let the turn end within 200 ms, and the server then started the queued message by itself. |
+| L6 | Codex: a steer (`turn/steer`) while a `Stop` hook holds | The steer was accepted at once, but the model saw it only when the hook ended. That is why collab doesn't hold Codex's turns. |
+| L7 | Codex: a `Stop` hook that starts a detached child and returns | Codex waited for the child: on Windows the child inherits the hook's output handle. Started through PowerShell's `Start-Process`, the turn ended in 1.4 s, and the child lived on and woke the idle session with `codex queue`. An `async: true` hook works too (0.24 s), but it is a new entry, which the user would have to trust. |
+| L8 | Codex: the desktop app's `codex.exe` run from outside the app | Runs (`codex-cli 0.171.0-alpha`). The idle listener uses the `codex.exe` that runs the session. |
+| L9 | Claude Code 2.1: a `Stop` hook and an `asyncRewake` hook with a timeout of 20 days (1,728,000 s) | Both ran to the end (5 s and 4 s), and the `asyncRewake` hook's exit 2 woke the session. The timeout is accepted and doesn't overflow. A hook gets `CLAUDE_PID`, but not its timeout. |
+| L10 | Gemini CLI 0.71: how it runs a command hook (read in its bundle) | It times the hook with `setTimeout(timeout)` and has no other limit. It doesn't stop the hook on Esc: the UI gives the prompt back within a second, and the hook runs on. It passes an entry's `env` to the hook. Each `decision: deny` takes one of the turn's 100 continuations. |
+
 ## Races (2026-11-30)
 
 Ten processes that each send two messages at once: on one machine (one write lock) 22 s, as five machines (no common lock) 25 s. Nothing failed, 20 messages, all numbers unique. A fetch by another process can make a commit visible before its tree, so a read that finds the tree incomplete fetches again.

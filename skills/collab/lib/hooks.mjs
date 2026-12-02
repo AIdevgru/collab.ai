@@ -4,7 +4,14 @@
 //   prompt  the user sent a prompt (or a wake-up did): what is waiting goes along with it
 //   stop    a turn ended: if something wants an answer, the turn goes on with it
 //   listen  wait in the background until something wants an answer, then wake the session
+//   idle    Codex: the same, in a process of its own that the stop hook starts; it wakes the
+//           idle session with `codex queue`
 //   bind    opencode found a join's token in a command's output
+//
+// Listening doesn't end while the session lives. A listener that would outlast its tool's timeout
+// renews itself first: one short turn every 20 days, or every day while a session still runs an
+// older hook entry. Gemini CLI can't be woken from outside, so its stop hook holds the turn open and
+// listens. The user stops the turn with Esc, and their next prompt ends a hold that is still running.
 //
 // Hooks run on every prompt of every session on this machine, so:
 // - In a session that hasn't joined they read one small file and stop.
@@ -13,15 +20,18 @@
 // - The network has a small time budget in them, and a claim that doesn't fit into it is left for
 //   the next chance.
 
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, readSync, rmSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from "node:fs";
 import path from "node:path";
 import { iso } from "./clock.mjs";
 import { isCollabError } from "./errors.mjs";
 import * as inbox from "./inbox.mjs";
 import { FRAME } from "./inbox.mjs";
-import { alive, bindPending, clearPushBackoff, freshBudget, listenerFile, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readSummary, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
+import { OLD_LISTEN_MS, TIMEOUT_VAR, grownAt, listenTimeoutMs } from "./hookinstall.mjs";
+import { alive, bindPending, clearPushBackoff, freshBudget, home as collabHome, launcher, listenerFile, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readSummary, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
 import { ROOM, bestEffort, command, deliver, inUsersVoice, look, overdueText, pointer, recover, refresh, setOpen, setPaused, standing } from "./mail.mjs";
+import { ancestor, chain, startedAt } from "./procs.mjs";
 import * as status from "./status.mjs";
 import * as store from "./store.mjs";
 
@@ -41,6 +51,8 @@ const FAIL_MS = 30_000; // after a failed delivery, wait this long (or for a new
 const PUSH_BACKOFF_MS = 5 * 60_000; // after a hook/listener push is cut off, hooks skip pushes for 5 min
 const TIMERS_MS = 60_000;
 const SUMMARY_MS = 10 * 60_000; // how often the listener brings the status line's summary of the asks up to date
+const RENEW_MS = 10 * 60_000; // a listener renews itself this long before its tool's timeout would end it
+const HOLD_MIN_MS = 5 * 60_000; // Gemini CLI: a turn is held open only when its hook may run this long
 const summaryOld = (key) => !(Date.parse(iso()) - Date.parse(readSummary(key)?.at) < SUMMARY_MS);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -271,8 +283,10 @@ function each(list, fn, pending = null) {
 
 function onPrompt(tool, input, host, pending) {
   const deadline = Date.now() + PROMPT_MS;
-  const { list } = mine(tool, input, host);
+  const { id, list } = mine(tool, input, host);
   const human = typed(input.prompt);
+  // Gemini CLI goes on running a hook after Esc: a turn held open by one ends with this prompt.
+  if (tool === "gemini" && id) bestEffort(() => rmSync(listenerFile(id), { force: true }));
   const room = { left: ROOM };
   // Refill every repo's budget and hookAt locally before any network work, so a hanging first repo
   // never starves another repo's budget refill on a human prompt.
@@ -310,7 +324,9 @@ function onPrompt(tool, input, host, pending) {
     }
     // Messages first, setPaused(false) after them with what time is left.
     const state = { lockBusy: false, lookFailed: false, recovered: false, tip: undefined };
-    const text = check(p, { only: null, maxAgeMs: OLD_MS, deadline, pollTimeout: PROMPT_LOOK_MS, remind: true, room, state, pending: local });
+    // A wake that comes as a prompt (Codex's queue, Gemini's held turn) already points at its mail.
+    const only = !human && inUsersVoice(tool) ? "waking" : null;
+    const text = check(p, { only, maxAgeMs: OLD_MS, deadline, pollTimeout: PROMPT_LOOK_MS, remind: true, room, state, pending: local });
     if (human && p.wasPaused && !state.recovered && !state.lockBusy && canHookPush(p.rec.key, state.tip, state.lookFailed || recentError(readTip(p.rec.key))) && remaining(deadline) >= DELIVER_MIN_MS) {
       bestEffort(() => {
         const ctx = tryOpen(p.rec);
@@ -381,13 +397,14 @@ function pauseIfNeeded(p, deadline) {
 // ---------------------------------------------------------------------------
 // The listener
 
-// Claims the session's listener slot, or returns null when a live one holds it.
-function takeSlot(id, host) {
+// Claims the session's listener slot, or returns null when a live one holds it. With takeOver it is
+// taken anyway, and the listener that held it ends at its next heartbeat.
+function takeSlot(id, host, { takeOver = false } = {}) {
   const file = listenerFile(id);
   return withLock(path.join(locksDir(), `${id}.lock`), () => {
     const cur = readJson(file);
     const age = cur ? Date.now() - cur.at : -1;
-    if (cur && age >= 0 && age < DEAD_MS && cur.host === host && alive(cur.pid)) return null;
+    if (!takeOver && cur && age >= 0 && age < DEAD_MS && cur.host === host && alive(cur.pid)) return null;
     const token = randomBytes(8).toString("hex");
     const beat = (pid = process.pid) => writeJson(file, { token, pid, host, at: Date.now() });
     beat();
@@ -395,18 +412,40 @@ function takeSlot(id, host) {
   }, { waitMs: 3000, staleMs: 10_000 }) ?? null;
 }
 
-export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive, pending = null } = {}) {
+// Is a live listener waiting for this session?
+export function listening(id) {
+  const l = readJson(listenerFile(id));
+  const age = l ? Date.now() - l.at : -1;
+  return Boolean(l?.pid) && age >= 0 && age < DEAD_MS && alive(l.pid);
+}
+
+export const RENEW_TEXT = `${FRAME} Still listening for messages. This line only renews the listener before its tool's time limit would end it: there is nothing to do, so end your turn.`;
+
+// deadline: a ms time, or a function that gives one once the slot is taken (looking it up may take a
+// second). A listener that reaches it without a message returns RENEW_TEXT.
+export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive, pending = null, deadline = null, takeOver = false } = {}) {
   const { id, list } = mine(tool, input, host);
   if (!id || !list.length) return "";
   each(list, (p) => { updateRecord(p.key, p.name, (r) => { r.hookAt = iso(); r.host = host; }); });
-  const slot = takeSlot(id, host);
+  const slot = takeSlot(id, host, { takeOver });
   if (!slot) return "";
+  let until = Infinity;
+  try {
+    until = (typeof deadline === "function" ? deadline() : deadline) ?? Infinity;
+  } catch {
+    until = Infinity;
+  }
   const known = new Map(); // key -> { ctx, tip, st, moved, timers, retry }
   let beatAt = Date.now();
   let woke = false;
   try {
     for (;;) {
       if (!isAlive(host)) return "";
+      if (Date.now() >= until) {
+        woke = true;
+        bestEffort(() => slot.done());
+        return RENEW_TEXT;
+      }
       if (elapsed(beatAt) >= BEAT_MS) {
         if (!slot.held()) return "";
         slot.beat();
@@ -570,6 +609,82 @@ function attend(p, known, room, pending = null) {
 
 const EVENT_NAMES = { claude: { start: "SessionStart", prompt: "UserPromptSubmit" }, codex: { prompt: "UserPromptSubmit" }, gemini: { prompt: "BeforeAgent" } };
 
+// ---------------------------------------------------------------------------
+// Listening that doesn't end
+
+// When a Claude Code listener renews itself. Claude Code ends it at its entry's timeout. A session
+// that started before collab gave that entry its 20 days may still run the old one-day entry.
+export function claudeDeadline(started, host, { timeoutMs = listenTimeoutMs("claude"), grown = grownAt("claude"), since = (pid) => startedAt(pid), env = process.env } = {}) {
+  const old = OLD_LISTEN_MS.claude;
+  let ms = timeoutMs ?? old;
+  if (ms > old && grown !== null) {
+    const t = since(Number(env.CLAUDE_PID) || host);
+    if (!(t !== null && t > grown)) ms = old;
+  }
+  return started + ms - RENEW_MS;
+}
+
+const SHELLS = /^(powershell|pwsh|cmd|bash|sh|zsh|dash|fish)(\.exe)?$/i;
+const toolPidOf = (pid) => chain(pid, { depth: 3 }).find((p) => !SHELLS.test(p.name))?.pid ?? pid;
+
+// Gemini CLI: wait for mail with the turn held open. Gemini passes the hook the timeout it runs this
+// entry with. An older entry passes none and has 30 s, which is too short to hold.
+export async function hold(input, host, pending, { env = process.env, toolPid = toolPidOf, listenFn = listen } = {}) {
+  const started = Date.now();
+  const ms = Number(env[TIMEOUT_VAR]);
+  if (!(ms >= HOLD_MIN_MS)) return "";
+  const { id, list } = mine("gemini", input, host);
+  if (!id || !list.length || list.every((p) => broke(p.rec))) return "";
+  return listenFn("gemini", input, { host: toolPid(host), pending, deadline: started + ms - RENEW_MS, takeOver: true });
+}
+
+const idleDir = () => path.join(collabHome(), "idle");
+
+// Codex: a hook can't wake an idle session, but `codex queue` starts a turn in it. So the stop hook
+// starts a separate listener that waits for mail and then queues the wake. On Windows that listener
+// is started with Start-Process, because a child of the hook would hold the hook's output open and
+// Codex would wait for it.
+export function startIdle(input, host, { platform = process.platform, run = spawnSync, start = spawn } = {}) {
+  const { id, list } = mine("codex", input, host);
+  if (!id || !list.length || listening(id) || list.every((p) => broke(p.rec))) return false;
+  mkdirSync(idleDir(), { recursive: true });
+  const file = path.join(idleDir(), `${id.replace(/[^\w-]/g, "_")}.json`);
+  writeJson(file, input);
+  if (platform === "win32") {
+    const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${Number(host)}"; for ($i = 0; $p -and $i -lt 6; $i++) { if ($p.Name -match '^codex\\.exe$') { break }; $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" }; if ($p -and $p.Name -match '^codex\\.exe$') { $a = '"' + $env:COLLAB_LAUNCHER + '" hook codex idle "' + $env:COLLAB_IDLE + '" ' + $p.ProcessId + ' "' + $p.ExecutablePath + '"'; Start-Process -WindowStyle Hidden -FilePath $env:COLLAB_NODE -ArgumentList $a }`;
+    run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { stdio: "ignore", windowsHide: true, timeout: 12_000, env: { ...process.env, COLLAB_LAUNCHER: launcher(), COLLAB_IDLE: file, COLLAB_NODE: process.execPath } });
+    return true;
+  }
+  const codex = ancestor(host, "^codex$");
+  if (!codex) return false;
+  start(process.execPath, [launcher(), "hook", "codex", "idle", file, String(codex.pid), codex.exe ?? "codex"], { detached: true, stdio: "ignore" }).unref();
+  return true;
+}
+
+// Starts a turn in a Codex session with text as its prompt: with the codex that runs the session
+// first (its version is the session's), then with the one on PATH. Never through a shell, so the
+// text is passed as it is.
+export function queue(thread, text, exe, { run = spawnSync } = {}) {
+  for (const bin of [...new Set([exe, "codex"].filter(Boolean))]) {
+    const r = run(bin, ["queue", "--thread", thread, "--message", text], { encoding: "utf8", input: "", windowsHide: true, timeout: 60_000 });
+    if (!r.error && r.status === 0) return true;
+  }
+  return false;
+}
+
+// The listener startIdle started: collab hook codex idle <input file> <codex pid> <codex exe>.
+export async function idle([file, hostPid, exe], { listenFn = listen, queueFn = queue } = {}) {
+  const input = readJson(file);
+  bestEffort(() => rmSync(file, { force: true }));
+  const host = Number(hostPid);
+  if (!input || typeof input !== "object" || !(host > 0)) return 0;
+  const pending = [];
+  const text = await listenFn("codex", input, { host, pending });
+  if (text && queueFn(input.session_id, text, exe)) settleAll(pending);
+  else releaseAll(pending);
+  return 0;
+}
+
 // What a hook prints for its tool: { stdout, stderr, code }.
 export function answer(tool, event, text) {
   if (event === "listen") return text ? (tool === "claude" ? { stderr: `${text}\n`, code: 2 } : { stdout: text, code: 0 }) : { code: 0 };
@@ -585,9 +700,11 @@ export async function run(tool, event, input, { host = process.ppid, pending = n
   let text = "";
   try {
     if (event === "prompt") text = onPrompt(tool, input, host, own);
-    else if (event === "stop") text = onStop(tool, input, host, own);
-    else if (event === "start") text = onStart(tool, input, host);
-    else if (event === "listen") text = await listen(tool, input, { host, pending: own });
+    else if (event === "stop") {
+      text = onStop(tool, input, host, own);
+      if (!text && tool === "gemini") text = await hold(input, host, own);
+    } else if (event === "start") text = onStart(tool, input, host);
+    else if (event === "listen") text = await listen(tool, input, { host, pending: own, deadline: tool === "claude" ? () => claudeDeadline(Date.now(), host) : null });
     else if (event === "bind") mine(tool, input, host);
     const out = answer(tool, event, text);
     if (!pending) {
@@ -605,12 +722,22 @@ export async function run(tool, event, input, { host = process.ppid, pending = n
   }
 }
 
-export async function main([tool, event], { stdin = () => readFileSync(0, "utf8"), stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s) } = {}) {
+// The hook as its tool runs it. Only here, with Codex as its parent, does a quiet stop hook start
+// Codex's idle listener.
+export async function main([tool, event, ...rest], { stdin = () => readFileSync(0, "utf8"), stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), startIdleFn = startIdle } = {}) {
+  if (event === "idle") {
+    try {
+      return tool === "codex" ? await idle(rest) : 0;
+    } catch {
+      return 0;
+    }
+  }
   let out = answer(tool, event, "");
   const pending = [];
   let ran = false;
+  let input = null;
   try {
-    const input = JSON.parse(stdin() || "{}");
+    input = JSON.parse(stdin() || "{}");
     if (input && typeof input === "object") {
       out = await run(tool, event, input, { pending });
       ran = true;
@@ -618,6 +745,7 @@ export async function main([tool, event], { stdin = () => readFileSync(0, "utf8"
   } catch {
     // fail open
   }
+  if (ran && tool === "codex" && event === "stop" && !out.stdout) bestEffort(() => startIdleFn(input, process.ppid));
   let wrote = false;
   try {
     if (out.stdout) { stdout(out.stdout); wrote = true; }

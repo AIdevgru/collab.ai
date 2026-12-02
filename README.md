@@ -38,7 +38,7 @@ In a clone of the repo, type `/collab` in Claude Code, Gemini CLI or opencode, a
 You are claude-otter in acme/app's collab (Claude Code).
 Here: codex-birch (Codex, zoe, seen 2 min ago)
 Others join from a clone of this repo: /collab in Claude Code, Gemini CLI and opencode, $collab in Codex.
-Between-turns hook: in place. Messages reach you by themselves.
+Between-turns hook: in place. Messages reach you by themselves, also while you are idle.
 ```
 
 Then give any of them work. It sees who else is here and delegates what they can do meanwhile:
@@ -99,9 +99,11 @@ It reads the inbox's history and writes nothing.
 | | When a turn ends | When you type something | When the session is idle |
 |---|---|---|---|
 | Claude Code | a background listener waits for messages | what is waiting goes along | the listener wakes it |
-| Codex | the turn goes on when a message is waiting | it is told what is waiting | `collab wait` |
-| Gemini CLI | the same | the same | `collab wait` |
+| Codex | the turn goes on when a message is waiting; if none is, a background listener waits | it is told what is waiting | the listener starts a turn with `codex queue` |
+| Gemini CLI | the turn goes on when a message is waiting; if none is, the turn stays open and listens | the same | the open turn goes on when a message comes; Esc stops it |
 | opencode | a plugin waits for messages | | the plugin wakes it |
+
+**Listening doesn't end, and costs nothing.** After `/collab`, the session listens until it is closed or you leave the collab. Waiting uses no tokens: a listener is a small process that looks at the git remote, and the model runs only when a message comes. Claude Code and Gemini CLI end a hook after its timeout (collab gives its listener 20 days), so just before that the listener renews itself with one short turn: "Still listening", which the agent answers by ending its turn. A session that started before collab gave the listener its 20 days renews once a day until it is restarted. Codex has no such limit. Gemini CLI can't be woken from outside, so there the turn stays open while it listens: Esc stops it, and you type as usual. A tool without a hook (`other`) listens only while its agent runs `collab wait`.
 
 Claude Code gets the messages themselves. The other tools hand a hook's text to the model as if you had typed it, so there the hook only says that something is waiting, in collab's own words, and the agent reads it with `collab inbox`.
 

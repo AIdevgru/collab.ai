@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { AFTER, HOOK_TOOLS, hooksStatus, installHooks, manual, ours, places, shellCommand, uninstallHooks } from "../../skills/collab/lib/hookinstall.mjs";
+import { AFTER, HOOK_TOOLS, LISTEN_S, TIMEOUT_VAR, hooksStatus, installHooks, listenTimeoutMs, manual, ours, places, shellCommand, uninstallHooks } from "../../skills/collab/lib/hookinstall.mjs";
 import { launcher } from "../../skills/collab/lib/machine.mjs";
 
 const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "collab-hooks-")));
@@ -107,6 +107,37 @@ test("an entry of ours is never rewritten: Codex would ask its user to trust it 
   put("codex", JSON.stringify(s));
   assert.equal(installHooks("codex", opts).status, "present");
   assert.equal(json("codex").hooks.Stop[0].hooks[0].timeout, 99);
+});
+
+test("a listener's timeout grows in place to 20 days, in Claude Code and Gemini CLI only", () => {
+  assert.equal(LISTEN_S, 20 * 86_400);
+  assert.ok(LISTEN_S * 1000 < 2 ** 31 - 1, "a JavaScript timer can wait that long");
+  for (const tool of ["claude", "gemini"]) installHooks(tool, opts);
+  assert.equal(listenTimeoutMs("claude", opts), LISTEN_S * 1000);
+  assert.equal(listenTimeoutMs("gemini", opts), LISTEN_S * 1000);
+  assert.equal(listenTimeoutMs("codex", opts), null);
+  const g = json("gemini");
+  const stop = g.hooks.AfterAgent[0].hooks[0];
+  stop.timeout = 30_000;
+  delete stop.env;
+  put("gemini", JSON.stringify(g));
+  const c = json("claude");
+  c.hooks.Stop[0].hooks[0].timeout = 86_400;
+  put("claude", JSON.stringify(c));
+  for (const tool of ["claude", "gemini"]) assert.equal(hooksStatus(tool, opts).status, "outdated", tool);
+  assert.equal(listenTimeoutMs("claude", opts), 86_400_000, "the shortest of its listener entries");
+  assert.equal(installHooks("gemini", opts).status, "updated");
+  assert.equal(installHooks("claude", opts).status, "updated");
+  const after = json("gemini").hooks.AfterAgent[0].hooks[0];
+  assert.equal(after.timeout, LISTEN_S * 1000);
+  assert.deepEqual(after.env, { [TIMEOUT_VAR]: String(LISTEN_S * 1000) });
+  assert.equal(json("claude").hooks.Stop[0].hooks[0].timeout, LISTEN_S);
+  assert.equal(installHooks("claude", opts).status, "present");
+  // A longer timeout someone set by hand stays.
+  const longer = json("claude");
+  longer.hooks.Stop[0].hooks[0].timeout = LISTEN_S + 5;
+  put("claude", JSON.stringify(longer));
+  assert.equal(installHooks("claude", opts).status, "present");
 });
 
 test("an entry whose node or launcher is gone is put in again", () => {
