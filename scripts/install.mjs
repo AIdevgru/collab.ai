@@ -369,6 +369,9 @@ export function install({ home = homedir(), copy = false, dryRun = false, hooks 
       else if (r.status === "installed" || r.status === "missing") {
         actions.push(`${pre}add ${tool}'s between-turns hook to ${r.file}`);
         notes.push(AFTER[tool]);
+      } else if (r.status === "updated" || r.status === "outdated") {
+        actions.push(`${pre}give ${tool}'s listener in ${r.file} time to wait for as long as the session lives`);
+        notes.push(AFTER[tool]);
       } else if (r.status === "unreadable") notes.push(`left ${r.file} alone (${r.why}). To see what to add to it: node "${launcher.replaceAll("\\", "/")}" hooks install ${tool}`);
     }
   }

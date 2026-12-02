@@ -4,17 +4,26 @@
 // A settings file is merged, never rewritten from scratch: the other hooks and settings, the
 // indentation, the line ends and a BOM stay. It is backed up before the first change, written
 // atomically, through a symlink if it is one, and left alone when it can't be parsed. An entry of
-// ours that is already there is never touched, because Codex asks its user to trust every new
-// version of a hook.
+// ours that is already there is never rewritten, because Codex asks its user to trust every new
+// version of a hook. The one exception is the timeout of a listener in Claude Code and Gemini CLI,
+// which neither asks about: it only grows, to LISTEN_S.
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { launcher, locksDir, modeOf, withLock, writeAtomic } from "./machine.mjs";
+import { home as collabHome, launcher, locksDir, modeOf, readJson, withLock, writeAtomic, writeJson } from "./machine.mjs";
 
 const DAY_S = 86_400;
+// How long a listener may wait for mail: 20 days. Claude Code and Gemini CLI time a hook with a
+// JavaScript timer, which can't wait longer than 24.8 days; both took 20 days (docs/spikes.md). A
+// listener renews itself before its time is up, so listening never ends while the session lives.
+export const LISTEN_S = 20 * DAY_S;
+// The timeouts collab put in before listeners renewed themselves.
+export const OLD_LISTEN_MS = { claude: DAY_S * 1000, gemini: 30_000 };
+// Gemini CLI passes an entry's env to its hook, so the hook knows the timeout Gemini runs it with.
+export const TIMEOUT_VAR = "COLLAB_HOOK_TIMEOUT_MS";
 const slash = (p) => p.replaceAll("\\", "/");
 
 // { event of the tool: [our event, ...] }
@@ -53,14 +62,74 @@ export function shellCommand(tool, event, { node = process.execPath, onPath = no
   return onPath ? `node ${tail}` : `& "${slash(node)}" ${tail}`;
 }
 
+// What a listener entry needs that an older one may lack: { tool: { event: fields } }.
+const LISTENING = {
+  claude: { listen: { timeout: LISTEN_S } },
+  gemini: { stop: { timeout: LISTEN_S * 1000, env: { [TIMEOUT_VAR]: String(LISTEN_S * 1000) } } },
+};
+
 function entry(tool, event) {
   if (tool === "claude") {
-    const h = { type: "command", command: slash(process.execPath), args: [launcher(), "hook", "claude", event], timeout: event === "listen" ? DAY_S : 15 };
+    const h = { type: "command", command: slash(process.execPath), args: [launcher(), "hook", "claude", event], timeout: 15, ...LISTENING.claude[event] };
     return event === "listen" ? { ...h, asyncRewake: true } : h;
   }
   const command = shellCommand(tool, event);
-  if (tool === "gemini") return { name: `collab-${event}`, type: "command", command, timeout: event === "stop" ? 30_000 : 15_000 };
+  if (tool === "gemini") return { name: `collab-${event}`, type: "command", command, timeout: 15_000, ...LISTENING.gemini[event] };
   return { type: "command", command, timeout: event === "stop" ? 30 : 15 };
+}
+
+// Gives an older listener entry its time to listen. Whether anything changed.
+function grow(h, tool, ev) {
+  const want = LISTENING[tool]?.[ev];
+  if (!want) return false;
+  let changed = false;
+  if (!(Number(h.timeout) >= want.timeout)) {
+    h.timeout = want.timeout;
+    changed = true;
+  }
+  if (want.env && !isDeepStrictEqual(h.env, want.env)) {
+    h.env = { ...(h.env && typeof h.env === "object" ? h.env : {}), ...want.env };
+    changed = true;
+  }
+  return changed;
+}
+
+// When collab last gave a tool's listener more time: a session started before then may still run
+// the old entry, so its listener renews itself as early as the old timeout says.
+const grownFile = () => path.join(collabHome(), "hooks-grown.json");
+export const grownAt = (tool) => {
+  const t = Date.parse(readJson(grownFile())?.[tool]);
+  return Number.isFinite(t) ? t : null;
+};
+function noteGrown(tool) {
+  try {
+    writeJson(grownFile(), { ...(readJson(grownFile()) ?? {}), [tool]: new Date().toISOString() });
+  } catch {
+    // the listener then renews at the old timeout, which is only sooner
+  }
+}
+
+// The timeout, in ms, of collab's listener entry in a tool's settings (the shortest, when there are
+// several), or null.
+export function listenTimeoutMs(tool, { home, env } = {}) {
+  const event = Object.keys(LISTENING[tool] ?? {})[0];
+  if (!event) return null;
+  try {
+    const { data } = readSettings(places({ home, env })[tool].file);
+    let ms = null;
+    for (const groups of Object.values(data.hooks ?? {})) {
+      for (const g of Array.isArray(groups) ? groups : []) {
+        for (const h of Array.isArray(g?.hooks) ? g.hooks : []) {
+          if (ours(h, tool) !== event || !(Number(h.timeout) > 0)) continue;
+          const t = tool === "claude" ? Number(h.timeout) * 1000 : Number(h.timeout);
+          ms = ms === null ? t : Math.min(ms, t);
+        }
+      }
+    }
+    return ms;
+  } catch {
+    return null;
+  }
 }
 
 // Is this hook ours, and for which of our events? Recognized by what it runs, wherever node is.
@@ -145,9 +214,10 @@ function restore(file, s) {
   rmSync(backup, { force: true });
 }
 
-// Adds what is missing. Returns whether anything changed.
+// Adds what is missing, and gives listeners their time. Returns { added, grown }.
 function addHooks(data, tool) {
   let changed = false;
+  let grown = false;
   if (data.hooks !== undefined && (typeof data.hooks !== "object" || data.hooks === null || Array.isArray(data.hooks))) throw new Error('"hooks" is not an object');
   for (const [event, mine] of Object.entries(WANT[tool])) {
     const groups = data.hooks?.[event] ?? [];
@@ -161,7 +231,7 @@ function addHooks(data, tool) {
         if (stale(h) && mine.includes(ev)) {
           g.hooks[i] = entry(tool, ev);
           changed = true;
-        }
+        } else if (mine.includes(ev) && grow(h, tool, ev)) grown = true;
         have.add(ev);
       });
     }
@@ -171,7 +241,7 @@ function addHooks(data, tool) {
     data.hooks[event] = [...groups, { hooks: missing.map((ev) => entry(tool, ev)) }];
     changed = true;
   }
-  return changed;
+  return { added: changed, grown };
 }
 
 function dropHooks(data, tool) {
@@ -229,7 +299,8 @@ function locked(tool, dryRun, fn) {
   }
 }
 
-// { tool, file, status: "present" | "installed" | "missing" | "no tool" | "unreadable", changed }
+// { tool, file, status: "present" | "installed" | "updated" | "missing" | "no tool" | "unreadable" }.
+// "updated": only a listener's timeout grew.
 export function installHooks(tool, { home, env, dryRun = false, force = false } = {}) {
   const at = places({ home, env })[tool];
   if (!at) return { tool, status: "no tool" };
@@ -244,12 +315,14 @@ export function installHooks(tool, { home, env, dryRun = false, force = false } 
       return { status: "installed" };
     }
     const s = readSettings(at.file);
-    if (!addHooks(s.data, tool)) return { status: "present" };
+    const { added, grown } = addHooks(s.data, tool);
+    if (!added && !grown) return { status: "present" };
     if (!dryRun) {
       mkdirSync(path.dirname(at.file), { recursive: true });
       writeSettings(at.file, s);
+      if (grown) noteGrown(tool);
     }
-    return { status: "installed" };
+    return { status: added ? "installed" : "updated" };
   }) };
 }
 
@@ -269,9 +342,10 @@ export function uninstallHooks(tool, { home, env, dryRun = false } = {}) {
   }) };
 }
 
+// "outdated": in place, with a listener that would stop too soon.
 export function hooksStatus(tool, opts = {}) {
   const r = installHooks(tool, { ...opts, dryRun: true });
-  return { ...r, status: r.status === "installed" ? "missing" : r.status };
+  return { ...r, status: { installed: "missing", updated: "outdated" }[r.status] ?? r.status };
 }
 
 // For a settings file collab can't change itself: what to add by hand.
