@@ -20,8 +20,9 @@ import { iso } from "./clock.mjs";
 import { isCollabError } from "./errors.mjs";
 import * as inbox from "./inbox.mjs";
 import { FRAME } from "./inbox.mjs";
-import { alive, bindPending, clearPushBackoff, freshBudget, listenerFile, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
+import { alive, bindPending, clearPushBackoff, freshBudget, listenerFile, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readSummary, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
 import { ROOM, bestEffort, command, deliver, inUsersVoice, look, overdueText, pointer, recover, refresh, setOpen, setPaused, standing } from "./mail.mjs";
+import * as status from "./status.mjs";
 import * as store from "./store.mjs";
 
 const PROMPT_MS = 12_000; // prompt hooks have 15 s; all repos together share this deadline
@@ -39,6 +40,8 @@ const WOKE_MS = 3_600_000; // a listener file left by done() (pid: null) holds /
 const FAIL_MS = 30_000; // after a failed delivery, wait this long (or for a new tip)
 const PUSH_BACKOFF_MS = 5 * 60_000; // after a hook/listener push is cut off, hooks skip pushes for 5 min
 const TIMERS_MS = 60_000;
+const SUMMARY_MS = 10 * 60_000; // how often the listener brings the status line's summary of the asks up to date
+const summaryOld = (key) => !(Date.parse(iso()) - Date.parse(readSummary(key)?.at) < SUMMARY_MS);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const elapsed = (at) => {
@@ -484,6 +487,8 @@ function attend(p, known, room, pending = null) {
   if (changed) k.retry = false;
   const due = elapsed(k.timers) >= TIMERS_MS;
   if (due) k.timers = Date.now();
+  // The status line's summary of the repo's asks: local git only, so a hanging remote can't hold it.
+  if (k.st && (tipChanged || (due && summaryOld(rec.key)))) bestEffort(() => status.refresh(k.ctx, k.tip, k.st));
   if (!changed && !due && !nudged) return "";
   const is = standing(k.ctx, rec, k.st, { timeout: 20_000, offline: Boolean(t.error) });
   if (!is.st) {

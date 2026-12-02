@@ -9,18 +9,34 @@
 // has.
 
 import { spawn } from "node:child_process";
-import { participantsOf, readTip, sessionId } from "./machine.mjs";
+import { iso } from "./clock.mjs";
+import { participantsOf, readSummary, readTip, sessionId } from "./machine.mjs";
 
 const INNER_TIMEOUT_MS = 10_000;
 // Claude Code writes its JSON and closes stdin at once; by hand, stdin may stay open.
 const STDIN_TIMEOUT_MS = 1000;
+// How long the summary of the repo's asks counts: while nothing changed, until the window it covers
+// has moved too far; after a change, until the listener has had time to bring it up to date.
+const SUMMARY_SAME_TIP_MS = 3_600_000;
+const SUMMARY_NEW_TIP_MS = 5 * 60_000;
 
 const json = (text) => { try { return JSON.parse(text); } catch { return null; } };
 
+// "3 running, 70% done": the asks of the last 24 h, as collab status or the listener last saw them.
+function asks(key, tip) {
+  const s = readSummary(key);
+  if (!s || !(s.total > 0) || !(s.running >= 0) || !(s.finished >= 0)) return "";
+  const age = Date.parse(iso()) - Date.parse(s.at);
+  if (!(age >= 0 && age < (s.tip === tip ? SUMMARY_SAME_TIP_MS : SUMMARY_NEW_TIP_MS))) return "";
+  return `${s.running} running, ${Math.floor((100 * s.finished) / s.total)}% done`;
+}
+
 export function segment(session) {
   return participantsOf(sessionId("claude", session)).map(({ key, name, rec }) => {
-    const more = [rec.open ? `${rec.open} open` : "", rec.paused ? "paused" : "", readTip(key)?.error ? "offline" : ""].filter(Boolean);
-    return `(collab ${[name, ...more].join(", ")})`;
+    const t = readTip(key);
+    const more = [rec.open ? `${rec.open} open` : "", rec.paused ? "paused" : "", t?.error ? "offline" : ""].filter(Boolean);
+    const team = asks(key, t?.tip ?? null);
+    return `(collab ${[name, ...more].join(", ")}${team ? ` · ${team}` : ""})`;
   }).join(" ");
 }
 

@@ -13,6 +13,7 @@ import * as inbox from "./inbox.mjs";
 import { ago, line1, toolName } from "./inbox.mjs";
 import { NAME_RE, TOOLS, addPending, bindSession, dropInFlight, dropPending, envSessions, envTools, envVarOf, freshBudget, home, isAgentEnv, loadRecord, loadSession, readInFlight, records, saveRecord, updateRecord } from "./machine.mjs";
 import { bestEffort, command, deliver, forget, overdueText, recover, refresh, remoteTrouble, repoName, setOpen, standing } from "./mail.mjs";
+import * as status from "./status.mjs";
 import * as store from "./store.mjs";
 import { VERSION } from "./version.mjs";
 
@@ -32,6 +33,9 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
   collab show N                                  a message and its thread, also old ones
   collab wait [--for 9m]                         block until a message arrives
   collab who | log                               who is here | what was sent
+  collab status [--all] [--verbose]              asks in progress and how many are finished;
+       [--since 2h|3d|all] [--agent NAME]        --all lists the finished ones, --verbose who
+       [--json] [--watch [10s]]                  did what; --watch redraws (people only)
   collab leave | remove NAME                     leave | remove a session that died
   collab hooks [status|install|uninstall] [T]    the between-turns hooks
   collab limit N --as NAME                       (people only) wake-ups before NAME needs its human
@@ -39,7 +43,7 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
 T is one of ${TOOLS.join(", ")}.`;
 
 // What the old collab could do, for whoever still types it.
-const REMOVED = new Set(["plan", "next", "claim", "renew", "release", "abandon", "start", "ready", "review", "findings", "verify", "merge", "apply", "dashboard", "status", "init", "pause", "resume", "invite", "doctor", "relay", "tests", "config", "cancel", "worktree", "sync", "heartbeat", "tick"]);
+const REMOVED = new Set(["plan", "next", "claim", "renew", "release", "abandon", "start", "ready", "review", "findings", "verify", "merge", "apply", "dashboard", "init", "pause", "resume", "invite", "doctor", "relay", "tests", "config", "cancel", "worktree", "sync", "heartbeat", "tick"]);
 
 const WORDS = "acorn alder amber aspen badger basil birch bison brook cedar clover comet coral crane daisy delta ember falcon fern finch flint fox glade hazel heron holly iris ivy jasper juniper kestrel lark laurel linden lotus lynx maple marlin moss oak olive onyx orca osprey otter pearl pine plum poppy quartz raven reed robin rowan sage slate sorrel sparrow spruce swift tansy teal thistle tulip vale violet walnut willow wren yarrow zinnia".split(" ");
 
@@ -507,6 +511,22 @@ const COMMANDS = {
     if (ctx.repo) io.out(`In the browser: https://github.com/${ctx.repo}/tree/${tip}`);
   },
 
+  async status(ctx, { flags }, io) {
+    if (!status.sinceOf(flags.since, Date.parse(iso()))) fail(EXIT.PRECONDITION, "--since takes a time like 45m, 2h, 3d or 1w, a date like 2026-12-01, or all");
+    if (flags.agent !== undefined && (typeof flags.agent !== "string" || !NAME_RE.test(flags.agent))) fail(EXIT.PRECONDITION, "--agent needs a participant's name, as in: collab status --agent codex-birch");
+    if (flags.watch === undefined) return void io.out(statusOnce(ctx, flags));
+    if (isAgentEnv(io.env)) fail(EXIT.PRECONDITION, "--watch is for a terminal of your own: it never ends. An agent runs collab status without it.");
+    const every = duration(flags.watch === true ? "10s" : /^\d+(?:\.\d+)?$/.test(String(flags.watch)) ? `${flags.watch}s` : flags.watch, NaN);
+    if (!(every >= 2000)) fail(EXIT.PRECONDITION, "--watch takes how often to redraw, 2s or more, as in: collab status --watch 10s");
+    for (let i = 1; ; i++) {
+      const text = statusOnce(ctx, flags, { maxAgeMs: every });
+      const at = iso().slice(11, 19);
+      io.out(`${io.tty ? "\x1b[H\x1b[2J" : i > 1 ? "\n" : ""}${text}\n\n${at} UTC, every ${every / 1000} s. Ctrl+C stops.`);
+      if (io.watchTimes && i >= io.watchTimes) return;
+      await new Promise((res) => setTimeout(res, every));
+    }
+  },
+
   leave(ctx, { flags }, io) {
     const rec = whoAmI(ctx, io, flags);
     const r = store.write(ctx, (files) => inbox.leave(files, { name: rec.name, by: rec.name, now: iso(), epoch: rec.epoch }), {
@@ -598,6 +618,37 @@ function showInbox(ctx, rec, io, { always = false } = {}) {
   if (extra.length) io.out(`${printed ? "\n" : ""}${extra.join("\n\n")}`);
 }
 
+// One look at the asks, as text or JSON, for collab status. It needs no participant: anyone with a
+// clone may look. When the remote doesn't answer, it shows what this machine saw last.
+function statusOnce(ctx, flags, { maxAgeMs = 0 } = {}) {
+  const now = Date.parse(iso());
+  const since = status.sinceOf(flags.since, now);
+  const agent = flags.agent === undefined ? null : String(flags.agent);
+  const t = store.poll(ctx, { maxAgeMs });
+  let offline = t.error ?? null;
+  let at = null;
+  if (t.tip && !t.error) {
+    try {
+      at = store.readAt(ctx, t.tip);
+    } catch (e) {
+      if (!isCollabError(e) || e.fatal) throw e;
+      offline = e.message;
+    }
+  }
+  if (t.tip && !at) {
+    const files = store.readLocal(ctx, t.tip);
+    if (files) at = { tip: t.tip, files };
+  }
+  if (!at && offline) fail(EXIT.ENV, `could not read the inbox: ${offline}`);
+  const st = inbox.state(at?.files ?? new Map());
+  const s = at ? status.collect(ctx, at.tip, st, { now, since: since.at, agent }) : status.summarize(new Map(), { now, since: since.at, agent });
+  if (at && flags.since === undefined && !agent) bestEffort(() => status.keep(ctx.key, at.tip, s));
+  if (flags.json === true) return JSON.stringify(status.toJson(s, { repo: ctx.repo ?? null, tip: at?.tip ?? null, offline }), null, 2);
+  if (!at) return "Nothing has been sent in this repo's collab yet.";
+  const text = status.render(s, { repo: ctx.repo ?? null, label: since.label, all: flags.all === true, verbose: flags.verbose === true });
+  return offline ? `${text}\n\nNote: the remote didn't answer (${line1(offline, 200)}), so this is the inbox as this machine last saw it.` : text;
+}
+
 // A message that is not in anyone's inbox any more, as it was sent.
 function fromHistory(ctx, tip, n) {
   const re = new RegExp(`^inbox/[^/]+/new/${n}\\.md$`);
@@ -636,6 +687,7 @@ export async function main(argv, over = {}) {
     env: process.env,
     stdin: () => readFileSync(0, "utf8"),
     sayMs: 60_000, // how often wait says that it is still waiting
+    tty: Boolean(process.stdout.isTTY), // status --watch clears the screen only in a terminal
     out: (s) => { if (s) process.stdout.write(`${s}\n`); },
     err: (s) => process.stderr.write(`${s}\n`),
     ...over,

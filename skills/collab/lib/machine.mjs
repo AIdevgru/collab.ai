@@ -208,6 +208,12 @@ export function writeTip(key, data, since = Date.now()) {
     // only a cache
   }
 }
+// What collab status found, for the status line, which may not run git: { tip, at, running,
+// finished, total }.
+const summaryFile = (key) => path.join(repoDir(key), "status.json");
+export const readSummary = (key) => readJson(summaryFile(key));
+export const writeSummary = (key, data) => writeJson(summaryFile(key), data);
+
 export const writeLock = (key) => path.join(repoDir(key), "write.lock");
 export const pollLock = (key) => path.join(repoDir(key), "poll.lock");
 

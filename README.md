@@ -56,6 +56,28 @@ collab reply 12 --branch feat/slugify-tests --body-file answer.md
 
 Claude gets the answer, checks the branch and goes on. You can also join yourself from a terminal (`collab join`), and then `send`, `wait` and `reply` like everyone else.
 
+### See how it's going
+
+`/collab status` (or `collab status` in a terminal, joined or not) shows the asks in progress and how many of the last 24 hours' are finished:
+
+```
+acme/app's collab, the last 24 h: 4 of 6 asks finished (66%)
+
+In progress (2)
+  #5 codex-birch → claude-otter  Migrate the config  working 45 min · overdue
+  #11 claude-otter → fern        Review the README   waiting 15 min · not picked up
+
+4 finished: --all lists them, --verbose shows who did what.
+```
+
+- `--all` lists the finished ones: answered (how long it took, and the branch), not done, or withdrawn.
+- `--verbose` shows who did what: for each participant, what it works on, what it did and how long that took on average, what it didn't do, and what it asked of the others.
+- `--since 2h|3d|1w|2026-12-01|all` picks the window; `--agent NAME` shows one participant's asks.
+- `--json` is for scripts.
+- `--watch [10s]` redraws until Ctrl+C, in a terminal of your own.
+
+It reads the inbox's history and writes nothing.
+
 | Command | |
 |---|---|
 | `join [--as NAME] [--take]` | join this repo's collab. `--take` takes over the inbox of a session that died |
@@ -67,6 +89,7 @@ Claude gets the answer, checks the branch and goes on. You can also join yoursel
 | `show N` | a message and its thread, also an old one |
 | `wait [--for 9m]` | block until a message arrives |
 | `who`, `log` | who is here; what was sent |
+| `status [--all] [--verbose]` | the asks in progress and how many are finished; `--since`, `--agent`, `--json`, `--watch` |
 | `leave`, `remove NAME` | leave; remove a session that died |
 | `hooks [status\|install\|uninstall]` | the between-turns hooks |
 | `limit N --as NAME` | for people: how often NAME may be woken before it needs you |
@@ -97,7 +120,7 @@ In a session that hasn't joined, the hooks read one small file and stop. A hook 
 
 ## Status line
 
-`collab statusline` shows `(collab claude-otter, 2 open)` in a Claude Code session that has joined. It reads only this machine's files. Put your current status line command after `--`, and the segment goes at the end of its line:
+`collab statusline` shows `(collab claude-otter, 2 open · 3 running, 70% done)` in a Claude Code session that has joined: its own open messages, then the repo's asks of the last 24 hours as `collab status` sees them. It reads only this machine's files: the listener and `collab status` keep a summary there, and a summary that is out of date isn't shown. Put your current status line command after `--`, and the segment goes at the end of its line:
 
 ```json
 "statusLine": { "type": "command", "command": "node \"$HOME/.collab/bin/collab.mjs\" statusline -- <your current status line command>" }

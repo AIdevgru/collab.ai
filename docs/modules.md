@@ -12,6 +12,7 @@ Every module is in `skills/collab/lib/`, is an ES module and uses only Node's bu
 | `hooks.mjs` | what the tools' hooks run, and the listener | everything |
 | `hookinstall.mjs` | puts the hooks into the tools' settings and takes them out | settings files |
 | `opencode.mjs` | the opencode plugin (versions 1 and 2) | child processes |
+| `status.mjs` | `collab status`: what became of the asks, read from the ref's history (`store.changes`) | the summary file |
 | `statusline.mjs` | Claude Code's status line segment | `~/.collab`, read only |
 | `git.mjs`, `args.mjs`, `clock.mjs`, `errors.mjs`, `version.mjs` | child processes, arguments, time, exit codes | |
 
@@ -47,6 +48,7 @@ repos/<key>/agents/<name>.json          the participant's record on this machine
 repos/<key>/delivering/<name>.json      deliveries whose push has not settled yet (under write.lock)
 repos/<key>/push-backoff.json           { at, tip } stamp after a hook/listener push was cut off (5 min hook backoff)
 repos/<key>/tip.json                    { tip, at, since, error? } from the newest look at the remote
+repos/<key>/status.json                 { tip, at, running, finished, total }: the last 24 h of asks, for the status line
 repos/<key>/write.lock, poll.lock       one writer and one look at a time, per repo and machine
 pending/<token>.json                    a join that no hook has matched with a session yet
 locks/                                  locks for settings files and listener slots
