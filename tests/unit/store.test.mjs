@@ -486,3 +486,30 @@ test("write stops before pushing when less than minPushMs remains", async () => 
     r.cleanup();
   }
 });
+
+test("changes: what each commit did to the messages, and whose card it removed", () => {
+  const r = makeRepo();
+  try {
+    const ctx = store.open(r.clone("changes"));
+    assert.deepEqual(store.changes(ctx, null), { commits: [], truncated: false });
+    const ask = inbox.format({ n: 1, kind: "ask", from: "ann", to: ["bob"], thread: 1, hop: 1, at: "2026-11-30T10:00:00.000Z", subject: "Do it", body: "x" });
+    store.write(ctx, () => put({ "agents/ann.json": "{}\n", "agents/bob.json": "{}\n", "inbox/bob/new/1.md": ask }));
+    store.write(ctx, () => ({ changes: new Map([["agents/ann.json", "{\"seen\":1}\n"]]), message: "ann was seen\n", by: "ann" }));
+    store.write(ctx, () => ({ changes: new Map([["agents/bob.json", null], ["inbox/bob/new/1.md", null]]), message: "bob left\n", by: "bob" }));
+    const tip = store.tip(ctx);
+    const { commits, truncated } = store.changes(ctx, tip);
+    assert.equal(truncated, false);
+    assert.deepEqual(commits.map((c) => [c.subject, c.by, c.left, c.changes.map((ch) => [ch.status, ch.owner, ch.box, ch.n, ch.text === ask])]), [
+      ["test", null, [], [["A", "bob", "new", 1, true]]], // "t" is no participant's name
+      ["ann was seen", "ann", [], []],
+      ["bob left", "bob", ["bob"], [["D", "bob", "new", 1, true]]],
+    ]);
+    assert.ok(commits.every((c) => c.at === new Date(c.at).toISOString()));
+    const newest = store.changes(ctx, tip, { max: 1 });
+    assert.equal(newest.truncated, true);
+    assert.deepEqual(newest.commits.map((c) => c.subject), ["bob left"]);
+    assert.deepEqual(store.changes(ctx, tip, { since: Date.now() + 3_600_000 }).commits, []);
+  } finally {
+    r.cleanup();
+  }
+});

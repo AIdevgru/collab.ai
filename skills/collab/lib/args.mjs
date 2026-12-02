@@ -1,6 +1,6 @@
 // Tiny argv parser: `cmd pos... --flag value --bool`. No dependencies.
 
-const BOOLEANS = new Set(["help", "version", "take", "fyi", "again", "ask", "drop"]);
+const BOOLEANS = new Set(["help", "version", "take", "fyi", "again", "ask", "drop", "all", "verbose", "json"]);
 
 export function parseArgs(argv) {
   const out = { cmd: null, pos: [], flags: {} };

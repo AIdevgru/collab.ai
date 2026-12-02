@@ -55,6 +55,15 @@ A Markdown file: a header of `key: <JSON value>` lines between `---` lines (so n
 - `leave`, `remove`, and the next `join` after 48 hours without a sign take a participant out (the 48-hour and 1-hour checks assume reasonably synced clocks across machines, since git has no server clock). Its unanswered asks go back to their senders as answers, and whoever works on one of its own is told.
 - An agent may `remove` only who wasn't seen for an hour; a person may always.
 
+## How it's going
+
+`collab status` reads what became of the asks from the ref's history, so nothing is written for it, and anyone with a clone may look.
+
+- Each commit says what it did to the message files (`store.changes`: `git log --raw` over `inbox/` and `agents/`, and one `cat-file --batch` for the files it added or removed). An ask is sent when its file appears in a `new/` box and picked up when it moves to `open/`. It is finished when it leaves: answered (an answer with its number in the same commit), not done (a "Not done:" answer, or its recipient's card removed in the same commit), or withdrawn by its sender.
+- The inbox as it is now wins over the history: what is in a box is in progress.
+- The window (24 hours, or `--since`) holds the asks still open and those sent or finished in it. The percentage is the finished ones out of those, rounded down, so 100% means all of them. At most 10,000 commits are read, from 5 minutes before the window, because commit dates come from the writers' clocks.
+- Claude Code's status line may not run git. `collab status` (its default view) and the listener (when the tip changes, and every 10 minutes) leave `{ tip, at, running, finished, total }` in `repos/<key>/status.json`. The status line shows it for an hour while the tip is the same, and for 5 minutes after the tip moved.
+
 ## Nobody talks all night
 
 Messages wake agents, so two of them can keep each other busy with nobody there.
@@ -106,7 +115,7 @@ A sandboxed shell (Codex's default) can't write `.git` or push, and half a parti
 
 ## Left out on purpose
 
-Tasks, plans, claims, scopes, sub-PRs, reviews, verify, merge, dashboards, plan sessions, invites, session keepers and the relay of the older design; every GitHub API call (the one use of `gh` is `gh auth token` for a clone pinned to an account with `git config collab.login`); an outbox for sandboxed agents; a hook for Codex and Gemini CLI that blocks the end of a turn until mail comes (it would have to give way at once when the user types, and that isn't proven). `statusline` stays, because status lines run through it.
+Tasks, plans, claims, scopes, sub-PRs, reviews, verify, merge, dashboards kept anywhere (`status` only reads the ref), plan sessions, invites, session keepers and the relay of the older design; every GitHub API call (the one use of `gh` is `gh auth token` for a clone pinned to an account with `git config collab.login`); an outbox for sandboxed agents; a hook for Codex and Gemini CLI that blocks the end of a turn until mail comes (it would have to give way at once when the user types, and that isn't proven). `statusline` stays, because status lines run through it.
 
 ## Tests
 

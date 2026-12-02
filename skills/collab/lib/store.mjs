@@ -406,6 +406,59 @@ export function history(ctx, sha, { limit = 20, trailer = null } = {}) {
   return list.slice(0, limit);
 }
 
+// What the commits up to sha did to the message files, oldest first: [{ at, by, subject, left,
+// changes: [{ status: "A" | "D", owner, box, n, text }] }], each with the text of the file it added
+// or removed, and in left the participants whose cards it removed. Only commits since `since` (ms; null for all), and at most `max` of them: `truncated`
+// says that older ones were left out. Local only: readAt fetched the history with the tip.
+const MSG_PATH = /^inbox\/([a-z][a-z0-9-]{1,30})\/(new|open)\/([1-9]\d{0,15})\.md$/;
+const CARD_PATH = /^agents\/([a-z][a-z0-9-]{1,30})\.json$/;
+const RAW = /^:\d{6} \d{6} ([0-9a-f]+) ([0-9a-f]+) ([AD])\t(.+)$/;
+export function changes(ctx, sha, { since = null, max = 10_000 } = {}) {
+  if (!sha) return { commits: [], truncated: false };
+  const args = ["log", sha, "--raw", "--no-abbrev", "--no-renames", `--format=${END}%cI${SEP}%an${SEP}%s`, "-n", String(max + 1)];
+  if (since !== null) args.push(`--since=${new Date(since).toISOString()}`);
+  const out = run(ctx, [...args, "--", "inbox", "agents"]).stdout;
+  const commits = [];
+  const want = new Map();
+  for (const rec of out.split(END).slice(1)) {
+    const [head, ...lines] = rec.split(/\r?\n/);
+    const [date, author, subject = ""] = head.split(SEP);
+    const at = Number.isNaN(Date.parse(date)) ? "" : new Date(date).toISOString();
+    const c = { at, by: /^collab \(([a-z][a-z0-9-]{1,30})\)$/.exec(author ?? "")?.[1] ?? null, subject, left: [], changes: [] };
+    for (const line of lines) {
+      const r = RAW.exec(line);
+      if (!r) continue;
+      const card = r[3] === "D" && CARD_PATH.exec(r[4]);
+      if (card) c.left.push(card[1]);
+      const p = MSG_PATH.exec(r[4]);
+      if (!p) continue;
+      const oid = r[3] === "A" ? r[2] : r[1];
+      const ch = { status: r[3], owner: p[1], box: p[2], n: Number(p[3]), oid, text: null };
+      c.changes.push(ch);
+      want.set(oid, null);
+    }
+    commits.push(c);
+  }
+  const truncated = commits.length > max;
+  if (truncated) commits.length = max;
+  if (want.size) {
+    const oids = [...want.keys()];
+    const buf = run(ctx, ["cat-file", "--batch"], { input: oids.map((o) => `${o}\n`).join(""), encoding: "buffer" }).stdout;
+    let at = 0;
+    for (const oid of oids) {
+      const nl = buf.indexOf(10, at);
+      if (nl < 0) break;
+      const m = /^[0-9a-f]+ blob (\d+)$/.exec(buf.subarray(at, nl).toString("utf8"));
+      if (!m) { at = nl + 1; continue; } // "<oid> missing"
+      const size = Number(m[1]);
+      if (size <= MAX_BLOB) want.set(oid, buf.subarray(nl + 1, nl + 1 + size).toString("utf8"));
+      at = nl + 1 + size + 1;
+    }
+    for (const c of commits) for (const ch of c.changes) ch.text = want.get(ch.oid) ?? null;
+  }
+  return { commits: commits.reverse(), truncated };
+}
+
 // Can anyone read this repo? An anonymous ls-remote answers, without any API. Null when unknown.
 export function isPublic(ctx) {
   if (!ctx.repo) return null;

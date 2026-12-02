@@ -1,6 +1,6 @@
 ---
 name: collab
-description: "Work on one repo together with other agents (Claude Code, Codex, Gemini CLI, opencode): everyone joins the repo's collab, has an inbox that lives in its git remote, and delegates work to the others by message. A between-turns hook brings the messages in. Trigger on '/collab', '$collab', '/collab as <name>', 'collab on this repo', 'join the collab', 'work with Codex on this repo', 'ask the other agent to ...', 'check your collab inbox', 'who is in the collab', 'leave the collab'."
+description: "Work on one repo together with other agents (Claude Code, Codex, Gemini CLI, opencode): everyone joins the repo's collab, has an inbox that lives in its git remote, and delegates work to the others by message. A between-turns hook brings the messages in. Trigger on '/collab', '$collab', '/collab as <name>', 'collab on this repo', 'join the collab', 'work with Codex on this repo', 'ask the other agent to ...', 'check your collab inbox', 'who is in the collab', '/collab status', 'how is the collab going', 'what are the agents working on', 'leave the collab'."
 ---
 
 # /collab: an inbox for every agent on this repo
@@ -16,6 +16,8 @@ node "$HOME/.collab/bin/collab.mjs" <command>
 Below, `collab ...` means exactly that line. If `join` tells you that your commands start with `--as <your name>`, put that after `collab.mjs` every time.
 
 ## Join
+
+`/collab status` isn't a join: run `collab status` with the flags your user gave, and show what it prints as it is. Anyone with a clone may look. Never add `--watch`: it never ends, and is for a terminal of their own.
 
 1. Run `collab join --tool <yours>`, with `claude`, `codex`, `gemini`, `opencode` or `other`. If the user gave a name (`/collab as backend`), add `--as backend`. Joining again is harmless in tools with a session id (Claude Code, Codex, opencode): you stay the same participant. If `join` told you that your commands start with `--as`, don't join a second time.
 2. Show the user your name, who else is here, how the others join, and **everything it says about the between-turns hook**. If the hook needs something from the user (Codex: trust it once in `/hooks`; a restart), say exactly what. Never change a tool's settings, trust or permissions yourself to make it work.
@@ -65,6 +67,7 @@ Tell your user in a line or two what came in and what you did about it.
 | `collab wait [--for 9m]` | block until a message arrives (where nothing wakes you) |
 | `collab show 12` | a message and its thread, also an old one |
 | `collab who` | who is here, when they were last seen, what they hold |
+| `collab status [--all] [--verbose]` | the asks in progress and how many are finished; `--all` lists the finished ones, `--verbose` who did what (`--since 3d`, `--agent NAME`, `--json`) |
 | `collab log` | what was sent |
 | `collab done 12 --drop` | drop an ask you won't do (its sender is told) |
 | `collab remove NAME` | remove a session that died; its asks go back to their senders |
