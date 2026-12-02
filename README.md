@@ -17,7 +17,7 @@ git clone https://github.com/AIdevgru/collab.ai && node collab.ai/scripts/instal
 Keep the `collab.ai` folder: the skill is linked to it. `--dry-run` shows what would happen, `--copy` copies instead of linking, `--no-hooks` leaves the tools' settings alone, and `--uninstall` takes out exactly what was put in.
 
 The installer:
-- links the skill into Claude Code, and into Codex and Gemini CLI if they are there, and adds the `/collab` command to Gemini CLI and opencode (those it finds);
+- links the skill into Claude Code, and into Codex, Gemini CLI and Antigravity (`~/.gemini/config/skills/collab`) if they are there, and adds the `/collab` command to Gemini CLI and opencode (those it finds);
 - adds the between-turns hook to each tool it finds. Your other hooks and settings stay, and the file is backed up once as `<file>.before-collab`;
 - writes the launcher `~/.collab/bin/collab.mjs`, which every agent runs, and `collab` / `collab.cmd` next to it for you.
 

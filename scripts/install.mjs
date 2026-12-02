@@ -4,9 +4,10 @@
 //   node scripts/install.mjs [--home DIR] [--copy] [--no-hooks] [--dry-run] [--json] [--uninstall]
 //
 //   (default)    link <repo>/skills/collab into ~/.claude/skills/collab, ~/.codex/skills/collab and
-//                ~/.gemini/skills/collab (only if ~/.codex or ~/.gemini exists) and ~/.collab/skill (a
-//                junction on Windows, a symlink elsewhere); add the /collab command for Gemini CLI and
-//                opencode, and the between-turns hook of every tool found (hookinstall.mjs)
+//                ~/.gemini/skills/collab (only if ~/.codex or ~/.gemini exists),
+//                ~/.gemini/config/skills/collab (only if Antigravity is present under ~/.gemini),
+//                and ~/.collab/skill (a junction on Windows, a symlink elsewhere); add the /collab
+//                command for Gemini CLI and opencode, and the between-turns hook of every tool found (hookinstall.mjs)
 //   --no-hooks   leave the tools' settings alone; join installs the hook of the tool that joins
 //   --copy       copy instead of linking, for tools that do not follow links
 //   --home DIR   use DIR as the home directory (tests); default os.homedir()
@@ -166,7 +167,11 @@ export function install({ home = homedir(), copy = false, dryRun = false, hooks 
   const targets = [path.join(home, ".claude", "skills", "collab")];
   if (existsSync(path.join(home, ".codex"))) targets.push(path.join(home, ".codex", "skills", "collab"));
   else notes.push("Codex not found (no ~/.codex); skipped");
-  if (existsSync(path.join(home, ".gemini"))) targets.push(path.join(home, ".gemini", "skills", "collab"));
+  const gemini = path.join(home, ".gemini");
+  if (existsSync(gemini)) targets.push(path.join(gemini, "skills", "collab"));
+  if (existsSync(path.join(gemini, "config")) || existsSync(path.join(gemini, "antigravity")) || existsSync(path.join(gemini, "antigravity-cli"))) {
+    targets.push(path.join(gemini, "config", "skills", "collab"));
+  }
   targets.push(path.join(collabDir, "skill"));
 
   const links = [];

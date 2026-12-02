@@ -288,10 +288,12 @@ export function records(key) {
 }
 
 // The session ids the tools put in their shell commands' environment. opencode 1's come from
-// collab's own plugin. Gemini gives none: see the bind token in cli.mjs.
+// collab's own plugin. Gemini CLI gives none (see the bind token in cli.mjs); Antigravity sets
+// ANTIGRAVITY_CONVERSATION_ID.
 const SESSION_VARS = [
   ["claude", "CLAUDE_CODE_SESSION_ID"],
   ["codex", "CODEX_THREAD_ID"],
+  ["gemini", "ANTIGRAVITY_CONVERSATION_ID"],
   ["opencode", "COLLAB_OPENCODE_SESSION"],
   ["opencode", "OPENCODE_SESSION_ID"],
 ];
@@ -317,7 +319,7 @@ export function envTools(env = process.env) {
   const out = new Set(envSessions(env).map((s) => s.tool));
   if (env.CLAUDECODE) out.add("claude");
   if (env.CODEX_SESSION_ID || env.CODEX_SANDBOX) out.add("codex");
-  if (env.GEMINI_CLI) out.add("gemini");
+  if (env.GEMINI_CLI || env.ANTIGRAVITY_AGENT) out.add("gemini");
   if (env.OPENCODE) out.add("opencode");
   const ai = String(env.AI_AGENT ?? "").trim();
   if (ai) out.add(AI_AGENT_TOOL.exec(ai)?.[1].toLowerCase() ?? "other");

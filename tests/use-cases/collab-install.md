@@ -3,7 +3,7 @@
 Zach uses Claude Code, Codex, Gemini CLI and opencode and wants `/collab` in all of them.
 
 1. They clone the repo and run `node scripts/install.mjs --dry-run`. It says what it would do and changes nothing.
-2. `node scripts/install.mjs` links the skill into Claude Code, Codex and Gemini CLI, writes the launcher `~/.collab/bin/collab.mjs`, adds the `/collab` command to Gemini CLI and opencode, and puts the between-turns hook into all four tools. It prints what each tool still needs: Codex a one-time `/hooks` trust, others a restart.
+2. `node scripts/install.mjs` links the skill into Claude Code, Codex, Gemini CLI, and Antigravity (`~/.gemini/config/skills/collab`, when present under `~/.gemini`), writes the launcher `~/.collab/bin/collab.mjs`, adds the `/collab` command to Gemini CLI and opencode, and puts the between-turns hook into all four tools. It prints what each tool still needs: Codex a one-time `/hooks` trust, others a restart.
 3. A tool that isn't on this machine gets nothing, not even a folder.
 4. Running it again changes nothing.
 5. The hooks name the launcher, and the launcher works: from any folder, a session that hasn't joined prints nothing and exits 0.

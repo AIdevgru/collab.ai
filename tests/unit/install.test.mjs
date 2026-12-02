@@ -21,16 +21,18 @@ const same = (a, b) => realpathSync(a).toLowerCase() === realpathSync(b).toLower
 
 // Every link under home is removed before the recursive rm, so a junction can never take SKILL with it.
 function cleanup(home) {
-  for (const rel of [".claude/skills/collab", ".codex/skills/collab", ".gemini/skills/collab", ".collab/skill"]) {
+  for (const rel of [".claude/skills/collab", ".codex/skills/collab", ".gemini/skills/collab", ".gemini/config/skills/collab", ".collab/skill"]) {
     const p = path.join(home, rel);
     if (isLink(p)) unlinkSync(p);
   }
   rmSync(home, { recursive: true, force: true });
 }
 
-function withHome(fn, { codex = true } = {}) {
+function withHome(fn, { codex = true, gemini = false, antigravity = false } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), "collab-install-"));
   if (codex) mkdirSync(path.join(home, ".codex"));
+  if (gemini || antigravity) mkdirSync(path.join(home, ".gemini"));
+  if (antigravity) mkdirSync(path.join(home, ".gemini", typeof antigravity === "string" ? antigravity : "config"));
   try {
     return fn(home);
   } finally {
@@ -58,6 +60,40 @@ describe("install", () => {
         assert.ok(same(d, SKILL));
       }
     }));
+
+  test("with ~/.gemini links Gemini CLI, and with Antigravity also links ~/.gemini/config/skills/collab", () => {
+    withHome(
+      (home) => {
+        const r = install({ home });
+        assert.equal(r.ok, true);
+        const geminiSkill = path.join(home, ".gemini", "skills", "collab");
+        assert.ok(isLink(geminiSkill), "gemini skill is a link");
+        assert.ok(same(geminiSkill, SKILL));
+        assert.equal(existsSync(path.join(home, ".gemini", "config")), false);
+        assert.equal(r.manifest.links.length, 4);
+      },
+      { gemini: true },
+    );
+    for (const marker of ["config", "antigravity", "antigravity-cli"]) {
+      withHome(
+        (home) => {
+          const r = install({ home });
+          assert.equal(r.ok, true);
+          const geminiSkill = path.join(home, ".gemini", "skills", "collab");
+          const agySkill = path.join(home, ".gemini", "config", "skills", "collab");
+          assert.ok(isLink(geminiSkill), `${marker}: gemini skill is a link`);
+          assert.ok(isLink(agySkill), `${marker}: antigravity skill is a link`);
+          assert.ok(same(geminiSkill, SKILL));
+          assert.ok(same(agySkill, SKILL));
+          assert.equal(r.manifest.links.length, 5);
+          uninstall({ home });
+          assert.equal(lstatOrNull(geminiSkill), null);
+          assert.equal(lstatOrNull(agySkill), null);
+        },
+        { antigravity: marker },
+      );
+    }
+  });
 
   test("without ~/.codex only two links and a skip message", () =>
     withHome(
