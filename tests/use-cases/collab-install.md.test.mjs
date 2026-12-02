@@ -133,6 +133,8 @@ test("10: uninstall leaves the machine as it was", () => {
   const was = tree(home);
   install(home);
   assert.equal(tree(home)[rel(".gemini/config/skills/collab")], "link");
+  const skillsJson = JSON.parse(tree(home)[rel(".gemini/config/skills.json")]);
+  assert.equal(skillsJson.entries.length, 1);
   install(home, "--uninstall");
   assert.deepEqual(tree(home), was);
 });
