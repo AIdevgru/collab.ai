@@ -55,6 +55,15 @@ A Markdown file: a header of `key: <JSON value>` lines between `---` lines (so n
 - `leave`, `remove`, and the next `join` after 48 hours without a sign take a participant out (the 48-hour and 1-hour checks assume reasonably synced clocks across machines, since git has no server clock). Its unanswered asks go back to their senders as answers, and whoever works on one of its own is told.
 - An agent may `remove` only who wasn't seen for an hour; a person may always.
 
+## Nobody stalls
+
+Waiting for messages isn't enough: an agent can end its turn while it still holds an ask, and nothing starts it again. Every tool gets a heartbeat for that (`heartbeat.mjs`).
+
+- **The listener beats.** A session is idle from the moment a listener starts (at the end of a turn) until its next prompt (`idleAt` in the record; the prompt hook clears it, so a Claude Code listener left running from an earlier turn doesn't beat into a busy one). After 15 idle minutes, a participant that holds an open ask, and has no ask of its own out with someone else, is woken with a heartbeat that names the asks and says to go on, to answer with what it has, or to say in one line what it waits for. Claude Code, Codex's idle listener, Gemini CLI's held turn and opencode all get it. A due heartbeat doesn't wait for the listener's one-minute timers, because it reads only local state.
+- **`collab wait` beats** for tools without a hook: a wait of 5 minutes or more that ends without a message names the asks still held instead of saying "No message".
+- **Codex's desktop app** can't always be woken from outside (a queued prompt doesn't always start a turn in an idle thread), but it has a scheduler of its own: a heartbeat automation re-prompts one thread on a schedule (`automation.toml` in `$CODEX_HOME/automations/<id>/`, `kind = "heartbeat"`, `target_thread_id`). `join` in Codex tells the agent to make one with its `automation_update` tool, every 15 minutes, with a prompt collab writes; the prompt hook reminds a thread that has none every 6 hours at most (not where the app's folder isn't there, and not when one is paused, because its user paused it); `leave` says to delete it. Codex skips a heartbeat while the thread is busy. A thread whose automation is on gets no heartbeat from its listener, so it isn't woken twice.
+- **A heartbeat is a wake.** It costs one of the 20 wake-ups. The automation's prompt starts with `[collab] Heartbeat (Codex automation)`, so the prompt hook doesn't take it for the user's: it refills nothing, it names the held asks, it costs a wake-up only when there is mail or a held ask to act on, and with no wake-ups left it tells the agent to end its turn in one line. A heartbeat the idle listener queued comes back as a prompt that starts with `[collab] Heartbeat:` instead, and is neither paid for nor named again.
+
 ## How it's going
 
 `collab status` reads what became of the asks from the ref's history, so nothing is written for it, and anyone with a clone may look.
@@ -74,7 +83,7 @@ Messages wake agents, so two of them can keep each other busy with nobody there.
 - `collab limit N` sets another number and refuses in an agent's shell.
 - A thread takes no more asks after 10 messages.
 
-This is a stop for cooperative agents, kept in a file on their own machine: one that leaves and joins again starts afresh, and a prompt that a tool's own scheduler sends counts as typed.
+This is a stop for cooperative agents, kept in a file on their own machine: one that leaves and joins again starts afresh, and a prompt that a tool's own scheduler sends counts as typed, except collab's own heartbeat prompt.
 
 ## Who am I
 

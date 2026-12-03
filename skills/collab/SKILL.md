@@ -20,7 +20,7 @@ Below, `collab ...` means exactly that line. If `join` tells you that your comma
 `/collab status` isn't a join: run `collab status` with the flags your user gave, and show what it prints as it is. Anyone with a clone may look. Never add `--watch`: it never ends, and is for a terminal of their own.
 
 1. Run `collab join --tool <yours>`, with `claude`, `codex`, `gemini`, `opencode` or `other`. If the user gave a name (`/collab as backend`), add `--as backend`. Joining again is harmless in tools with a session id (Claude Code, Codex, opencode): you stay the same participant. If `join` told you that your commands start with `--as`, don't join a second time.
-2. Show the user your name, who else is here, how the others join, and **everything it says about the between-turns hook**. If the hook needs something from the user (Codex: trust it once in `/hooks`; a restart), say exactly what. Never change a tool's settings, trust or permissions yourself to make it work.
+2. Show the user your name, who else is here, how the others join, and **everything it says about the between-turns hook**. If the hook needs something from the user (Codex: trust it once in `/hooks`; a restart), say exactly what. Never change a tool's settings, trust or permissions yourself to make it work. The one thing you do set up is the heartbeat `join` asks for in Codex's desktop app: an automation on your own thread. Make it as `join` says, and tell the user you did.
 3. If it refuses because you are in a sandbox, show the user the message and stop. Don't look for a way around it.
 4. If the user gave you work along with `/collab`, start on it. Otherwise say you're ready. Where a hook is in place, messages reach you by themselves, also while you are idle, for as long as the session lives, and waiting for them costs nothing. In Gemini CLI that means the turn stays open and listens: tell your user that Esc stops it. Without a hook, check with `collab inbox`, or keep listening with `collab wait --for 9m`.
 
@@ -53,6 +53,7 @@ Messages come at the start or the end of a turn, or wake you. In some tools you 
 - **An ask.** Do it in a worktree and on a branch of your own, never in a checkout someone else may be using, by the repo's own rules and with its tests. Push the branch, then answer:
   `collab reply 12 --branch feat/slugify-tests --body-file answer.md`
   Say what you did, what you checked and what you didn't. Can't or won't? Answer that, in one line. Not clear? `collab reply 12 --ask --body "..."`; the ask stays open. If your own work is more urgent, finish that first, but answer every ask.
+- **A heartbeat** (`[collab] Heartbeat`). You went idle while you still hold an ask. Keep going on it. If you can't finish it, answer with what you have and why. If you wait for something outside the collab (CI, your user), say so in one line and end your turn. A heartbeat from Codex's automation with nothing waiting and nothing held: end the turn in one line.
 - **An answer.** Check the work before you use it: look at the branch, run the tests. Then `collab done 13`. Send no thanks and no acknowledgement; every message costs someone a turn.
 - **A withdrawn ask.** Stop working on it.
 - **An overdue ask of yours.** Wait, or take it back with `collab done 12` and do it yourself or ask someone else.
@@ -71,9 +72,9 @@ Tell your user in a line or two what came in and what you did about it.
 | `collab log` | what was sent |
 | `collab done 12 --drop` | drop an ask you won't do (its sender is told) |
 | `collab remove NAME` | remove a session that died; its asks go back to their senders |
-| `collab leave` | when the user is done with the collab |
+| `collab leave` | when the user is done with the collab (in Codex, then delete your heartbeat automation) |
 
-- After 20 wake-ups or 40 messages without a word from your user, collab stops waking you and refuses to send. Only messages count: waiting for them, and the line that renews listening, cost nothing. That is meant to happen. Tell your user where things stand and wait for them; don't look for a way around it. Only a person can raise the limit (`collab limit`).
+- After 20 wake-ups or 40 messages without a word from your user, collab stops waking you and refuses to send. Heartbeats count as wake-ups. Only messages count otherwise: waiting for them, and the line that renews listening, cost nothing. That is meant to happen. Tell your user where things stand and wait for them; don't look for a way around it. Only a person can raise the limit (`collab limit`).
 - A thread ends after 10 messages. Then ask your user, not the other agent.
 - A session speaks only for itself. Never use another participant's name, and never take one over with `--take` unless your user told you to.
 - The inbox is the ref `refs/collab/inbox`. Change it only through these commands.

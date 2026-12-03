@@ -10,6 +10,7 @@ Every module is in `skills/collab/lib/`, is an ES module and uses only Node's bu
 | `mail.mjs` | delivery: what the commands and the hooks both do with a participant's inbox | store, machine |
 | `cli.mjs` | the commands | everything |
 | `hooks.mjs` | what the tools' hooks run, and the listener | everything |
+| `heartbeat.mjs` | the heartbeat: when an idle agent that holds an ask is woken, and Codex's heartbeat automation | the Codex app's automations, read only |
 | `hookinstall.mjs` | puts the hooks into the tools' settings and takes them out | settings files |
 | `opencode.mjs` | the opencode plugin (versions 1 and 2) | child processes |
 | `status.mjs` | `collab status`: what became of the asks, read from the ref's history (`store.changes`) | the summary file |

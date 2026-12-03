@@ -28,6 +28,7 @@ import { iso } from "./clock.mjs";
 import { isCollabError } from "./errors.mjs";
 import * as inbox from "./inbox.mjs";
 import { FRAME } from "./inbox.mjs";
+import { BEAT_MS as HEARTBEAT_MS, TOLD_MS, codexAutomation, codexHowTo, held, heldText, isBeat } from "./heartbeat.mjs";
 import { OLD_LISTEN_MS, TIMEOUT_VAR, grownAt, listenTimeoutMs } from "./hookinstall.mjs";
 import { alive, bindPending, clearPushBackoff, freshBudget, home as collabHome, launcher, listenerFile, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readSummary, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
 import { ROOM, bestEffort, command, deliver, inUsersVoice, look, overdueText, pointer, recover, refresh, setOpen, setPaused, standing } from "./mail.mjs";
@@ -150,8 +151,9 @@ const eachHandle = (list, fn) => { const end = Date.now() + SETTLE_MS; for (cons
 const settleAll = (list) => eachHandle(list, (h, ms) => h.settle?.(ms));
 const releaseAll = (list) => eachHandle(list, (h, ms) => h.release?.(ms));
 
-// One participant's part of a prompt or stop hook: what to tell the agent, or "".
-function check(p, { only, maxAgeMs, deadline, pollTimeout, remind, room, state = null, pending = null }) {
+// One participant's part of a prompt or stop hook: what to tell the agent, or "". With beat (a
+// heartbeat's prompt), asks it still holds are named as such.
+function check(p, { only, maxAgeMs, deadline, pollTimeout, remind, room, state = null, pending = null, beat = false }) {
   const { rec } = p;
   const left = () => remaining(deadline);
   if (left() < 500) return "";
@@ -224,6 +226,15 @@ function check(p, { only, maxAgeMs, deadline, pollTimeout, remind, room, state =
   const subjects = !usersVoice;
   const due = overdueText(rec, st, { subjects });
   if (due) parts.push(due);
+  if (beat) {
+    const asks = held(st, rec.name).filter((m) => !shown.has(m.n));
+    if (asks.length) {
+      parts.push(heldText(rec, asks, iso(), { subjects }));
+      for (const m of asks) shown.add(m.n);
+    }
+  }
+  // Something to act on (not only the reminder of what is open): what a heartbeat pays a wake-up for.
+  if (state) state.woke = parts.length > 0;
   if (remind) {
     const line = bestEffort(() => inbox.openLine(box.filter((m) => !shown.has(m.n)), iso(), { subjects }), "");
     if (line) parts.push(`${FRAME} ${line}. To read one again: ${command(rec)} show N`);
@@ -285,6 +296,7 @@ function onPrompt(tool, input, host, pending) {
   const deadline = Date.now() + PROMPT_MS;
   const { id, list } = mine(tool, input, host);
   const human = typed(input.prompt);
+  const beat = isBeat(input.prompt);
   // Gemini CLI goes on running a hook after Esc: a turn held open by one ends with this prompt.
   if (tool === "gemini" && id) bestEffort(() => rmSync(listenerFile(id), { force: true }));
   const room = { left: ROOM };
@@ -297,6 +309,7 @@ function onPrompt(tool, input, host, pending) {
       p.rec = updateRecord(p.key, p.name, (r) => {
         r.hookAt = iso();
         r.host = host;
+        r.idleAt = null; // a turn starts
         if (human) r.budget = freshBudget(r.limit);
         // opencode's prompts can't carry a reminder, so its listener may point at unread mail again.
         if (human && tool === "opencode") r.pointed = [];
@@ -322,11 +335,19 @@ function onPrompt(tool, input, host, pending) {
       }
       return "";
     }
+    // A heartbeat's prompt (Codex's automation) is a wake: it pays like one, and with none left it
+    // says so instead.
+    if (beat && broke(p.rec)) {
+      pauseIfNeeded(p, deadline);
+      return OUT_OF_WAKES;
+    }
     // Messages first, setPaused(false) after them with what time is left.
-    const state = { lockBusy: false, lookFailed: false, recovered: false, tip: undefined };
+    const state = { lockBusy: false, lookFailed: false, recovered: false, tip: undefined, woke: false };
     // A wake that comes as a prompt (Codex's queue, Gemini's held turn) already points at its mail.
     const only = !human && inUsersVoice(tool) ? "waking" : null;
-    const text = check(p, { only, maxAgeMs: OLD_MS, deadline, pollTimeout: PROMPT_LOOK_MS, remind: true, room, state, pending: local });
+    let text = check(p, { only, maxAgeMs: OLD_MS, deadline, pollTimeout: PROMPT_LOOK_MS, remind: true, room, state, pending: local, beat });
+    if (beat && state.woke) bestEffort(() => spend(p));
+    if (tool === "codex") text = [text, codexReminder(p, input)].filter(Boolean).join("\n\n");
     if (human && p.wasPaused && !state.recovered && !state.lockBusy && canHookPush(p.rec.key, state.tip, state.lookFailed || recentError(readTip(p.rec.key))) && remaining(deadline) >= DELIVER_MIN_MS) {
       bestEffort(() => {
         const ctx = tryOpen(p.rec);
@@ -362,6 +383,22 @@ function spend(p) {
 
 const broke = (rec) => (rec.budget ?? freshBudget(rec.limit)).wakes <= 0;
 
+export const OUT_OF_WAKES = `${FRAME} Heartbeat: you have used up the wake-ups collab allows since your user last wrote to you, so it wakes you no more until they do. Don't check the inbox or take up work for this heartbeat: end your turn in one line.`;
+
+// Codex's desktop app: a thread that joined without its heartbeat automation is told how to make one,
+// at most every TOLD_MS. Nothing is said where there is no app, or where the thread has one (also a
+// paused one: its user paused it).
+function codexReminder(p, input) {
+  return bestEffort(() => {
+    if (codexAutomation(input.session_id) !== null) return "";
+    const now = Date.parse(iso());
+    const told = Date.parse(p.rec.beatToldAt ?? "");
+    if (told <= now && now - told < TOLD_MS) return "";
+    p.rec = updateRecord(p.key, p.name, (r) => { r.beatToldAt = iso(); }) ?? p.rec;
+    return `${FRAME} ${codexHowTo(p.rec)}`;
+  }, "");
+}
+
 function onStop(tool, input, host, pending) {
   const deadline = Date.now() + STOP_MS;
   const { list } = mine(tool, input, host);
@@ -377,7 +414,12 @@ function onStop(tool, input, host, pending) {
       return "";
     }
     const text = check(p, { only: "waking", maxAgeMs: FAST_POLL_MS, deadline, remind: false, room, pending: local });
-    if (text) bestEffort(() => spend(p));
+    if (text) {
+      bestEffort(() => spend(p));
+      // The turn goes on, so the session isn't idle, whatever a listener that started at this same
+      // end of turn wrote a moment ago.
+      bestEffort(() => updateRecord(p.key, p.name, (r) => { r.idleAt = null; }));
+    }
     return text;
   }, pending);
 }
@@ -423,12 +465,19 @@ export const RENEW_TEXT = `${FRAME} Still listening for messages. This line only
 
 // deadline: a ms time, or a function that gives one once the slot is taken (looking it up may take a
 // second). A listener that reaches it without a message returns RENEW_TEXT.
-export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive, pending = null, deadline = null, takeOver = false } = {}) {
+//
+// The listener is also the heartbeat (heartbeat.mjs): once the session has been idle for beatMs while
+// a participant holds an ask, it wakes the session about it. A Codex thread whose app re-prompts it
+// on a schedule has that heartbeat already.
+export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive, pending = null, deadline = null, takeOver = false, beatMs = HEARTBEAT_MS } = {}) {
   const { id, list } = mine(tool, input, host);
   if (!id || !list.length) return "";
-  each(list, (p) => { updateRecord(p.key, p.name, (r) => { r.hookAt = iso(); r.host = host; }); });
+  // A listener starts when a turn ends, so the session is idle from now until its next prompt. In
+  // Claude Code one may already listen from an earlier turn: it reads this from the record.
+  each(list, (p) => { updateRecord(p.key, p.name, (r) => { r.hookAt = iso(); r.host = host; r.idleAt = iso(); }); });
   const slot = takeSlot(id, host, { takeOver });
   if (!slot) return "";
+  const beat = { ms: beatMs, on: !(tool === "codex" && bestEffort(() => codexAutomation(input.session_id)?.status === "ACTIVE", false)) };
   let until = Infinity;
   try {
     until = (typeof deadline === "function" ? deadline() : deadline) ?? Infinity;
@@ -455,7 +504,7 @@ export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive
       if (!parts.length) return "";
       const room = { left: ROOM };
       const tickPending = [];
-      const text = each(parts, (p, local) => attend(p, known, room, local), tickPending);
+      const text = each(parts, (p, local) => attend(p, known, room, local, beat), tickPending);
       if (text) {
         // Keep the fresh host+timestamp on wake (with pid cleared) so /clear right after a wake
         // still sees this host while the next listener takes the slot at once.
@@ -474,7 +523,7 @@ export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive
 
 // One look at one participant's inbox. The session's clones share a look at the remote (poll), so
 // most looks are one small file.
-function attend(p, known, room, pending = null) {
+function attend(p, known, room, pending = null, beat = null) {
   const { rec } = p;
   let k = known.get(p.key);
   if (!k || k.clone !== rec.clone) {
@@ -528,7 +577,9 @@ function attend(p, known, room, pending = null) {
   if (due) k.timers = Date.now();
   // The status line's summary of the repo's asks: local git only, so a hanging remote can't hold it.
   if (k.st && (tipChanged || (due && summaryOld(rec.key)))) bestEffort(() => status.refresh(k.ctx, k.tip, k.st));
-  if (!changed && !due && !nudged) return "";
+  // A heartbeat that is due doesn't wait for the timers: local state only, so it is cheap to ask.
+  const beatDue = Boolean(beat?.on && k.st && !broke(rec) && Date.parse(iso()) - Date.parse(rec.idleAt ?? "") >= beat.ms && held(k.st, p.name).length);
+  if (!changed && !due && !nudged && !beatDue) return "";
   const is = standing(k.ctx, rec, k.st, { timeout: 20_000, offline: Boolean(t.error) });
   if (!is.st) {
     if (!is.out) k.retry = true; // look again once the remote answers
@@ -601,6 +652,11 @@ function attend(p, known, room, pending = null) {
   }
   const overdue = overdueText(rec, k.st, { subjects: !usersVoice });
   if (overdue) parts.push(overdue);
+  const idleFor = Date.parse(iso()) - Date.parse(rec.idleAt ?? "");
+  if (!parts.length && beat?.on && idleFor >= beat.ms) {
+    const asks = held(k.st, p.name);
+    if (asks.length) parts.push(heldText(rec, asks, iso(), { subjects: !usersVoice }));
+  }
   if (parts.length) bestEffort(() => spend(p));
   return parts.join("\n\n");
 }

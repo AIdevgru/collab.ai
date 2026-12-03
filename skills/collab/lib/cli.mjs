@@ -12,6 +12,7 @@ import { AFTER, HOOK_TOOLS, hooksStatus, installHooks, manual, uninstallHooks } 
 import * as inbox from "./inbox.mjs";
 import { ago, line1, toolName } from "./inbox.mjs";
 import { NAME_RE, TOOLS, addPending, bindSession, dropInFlight, dropPending, envSessions, envTools, envVarOf, freshBudget, home, isAgentEnv, loadRecord, loadSession, readInFlight, records, saveRecord, updateRecord } from "./machine.mjs";
+import { codexAutomation, codexHowTo, held, heldText } from "./heartbeat.mjs";
 import { bestEffort, command, deliver, forget, overdueText, recover, refresh, remoteTrouble, repoName, setOpen, standing } from "./mail.mjs";
 import * as status from "./status.mjs";
 import * as store from "./store.mjs";
@@ -228,6 +229,18 @@ const spendSend = (rec) => updateRecord(rec.key, rec.name, (r) => {
 
 const cardNote = (card, now) => (card?.pausedAt ? ` Its human is away (since ${ago(card.pausedAt, now)}), so it will not take this until they are back.` : "");
 
+// A Codex session id is codex-<thread>; the app's automations name the thread.
+const threadOf = (session) => (typeof session === "string" && session.startsWith("codex-") ? session.slice("codex-".length) : null);
+
+// What join says about a Codex thread's heartbeat automation (heartbeat.mjs).
+function codexBeat(ctx, rec, id, io) {
+  const a = bestEffort(() => codexAutomation(threadOf(id), { env: io.env }), undefined);
+  if (a?.status === "ACTIVE") return `Heartbeat: this thread has one (automation ${a.id}), so asks don't sit while it is idle.`;
+  if (a) return `Heartbeat: this thread's automation ${a.id} is ${String(a.status).toLowerCase()}, so asks may sit while it is idle. It is turned off: ask your user before you turn it on again.`;
+  bestEffort(() => updateRecord(ctx.key, rec.name, (r) => { r.beatToldAt = iso(); }));
+  return codexHowTo(rec);
+}
+
 const COMMANDS = {
   join(ctx, { flags }, io) {
     const tool = toolOf(io, flags);
@@ -293,6 +306,7 @@ const COMMANDS = {
     } else if (tool !== "human") {
       out.push(`There is no between-turns hook for this tool. Check after every turn: ${command(rec)} inbox. ${keepListening(rec)}`);
     }
+    if (tool === "codex") out.push(codexBeat(ctx, rec, id, io));
     io.out(out.join("\n"));
     if (r.inbox.length) showInbox(ctx, rec, io);
   },
@@ -487,6 +501,10 @@ const COMMANDS = {
           const hasWaiting = human ? waiting.length > 0 : waiting.some(inbox.wakes);
           if (lastError) fail(EXIT.ENV, `could not check the inbox: ${lastError}`);
           if (hasWaiting || recoverBusy) fail(EXIT.ENV, "could not take delivery of waiting messages; run collab inbox");
+          // The heartbeat of a tool without a hook: a long wait that ends while the agent holds an ask
+          // says so, and costs a wake-up like any other.
+          const asks = !human && st && Date.now() - started >= io.quietWaitMs ? held(st, rec.name) : [];
+          if (asks.length) return void io.out(heldText(rec, asks, iso()));
           quiet = true;
           return void io.out(`No message in ${flags.for ?? "9m"}.${human || IDLE[rec.tool] ? "" : `\nTo keep listening, run it again: ${command(rec)} wait --for 9m`}`);
         }
@@ -551,6 +569,8 @@ const COMMANDS = {
     });
     forget(rec);
     io.out(`${rec.name} left.${r.bounced.length ? ` Unanswered asks went back to ${[...new Set(r.bounced)].join(", ")}.` : ""}`);
+    const beat = rec.tool === "codex" ? bestEffort(() => codexAutomation(threadOf(rec.session), { env: io.env }), null) : null;
+    if (beat) io.out(`Delete this thread's collab heartbeat (automation ${beat.id}) now with your automation tool (automation_update): it has nothing to do any more.`);
   },
 
   remove(ctx, { pos, flags }, io) {
