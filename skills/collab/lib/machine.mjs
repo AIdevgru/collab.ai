@@ -6,6 +6,9 @@
 //   repos/<key>/agents/<name>.json      the participant's record on this machine
 //   repos/<key>/tip.json                { tip, at, error } from the newest look at the remote
 //   repos/<key>/*.lock                  who is writing, who is polling
+//   usage.json                          { commands: { <tool>: "<command>" } }: how this machine reads a
+//                                       tool's usage (collab usage-source)
+//   usage/<tool>.json                   { at, cmd (its hash), pct, resetsAt }: that command's last reading
 
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -442,3 +445,30 @@ export function bindPending(p, id) {
 
 export const WAKES = 20;
 export const freshBudget = (limit = WAKES) => ({ wakes: limit, sends: 2 * limit });
+
+// ---------------------------------------------------------------------------
+// The usage limit (usage.mjs): how this machine reads each tool's usage, set by a person.
+
+const usageFile = () => path.join(home(), "usage.json");
+
+export function usageCommands() {
+  const c = readJson(usageFile())?.commands;
+  return c && typeof c === "object" && !Array.isArray(c) ? c : {};
+}
+
+// Sets a tool's command, or with null takes it out. False when the file was busy.
+export function setUsageCommand(tool, cmd) {
+  return withLock(`${usageFile()}.lock`, () => {
+    const all = { ...usageCommands() };
+    if (cmd) all[tool] = cmd;
+    else delete all[tool];
+    writeJson(usageFile(), { commands: all });
+    return true;
+  }, { waitMs: 2000, staleMs: 10_000 }) === true;
+}
+
+export const usageCacheFile = (tool) => path.join(home(), "usage", `${tool}.json`);
+
+// Does a participant of this tool on this machine have a usage limit? (Claude Code's check after each
+// tool call is in its settings only while one does.)
+export const usageLimited = (tool) => repoKeys().some((k) => records(k).some((r) => r.tool === tool && r.usage?.limit));

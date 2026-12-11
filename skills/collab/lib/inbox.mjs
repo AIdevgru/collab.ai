@@ -4,7 +4,7 @@
 //
 //   format                     the layout version
 //   next                       the next message number
-//   agents/<name>.json         { name, tool, by, joinedAt, seenAt, epoch, pausedAt? }
+//   agents/<name>.json         { name, tool, by, joinedAt, seenAt, epoch, pausedAt?, pausedWhy?, pausedUntil? }
 //   inbox/<name>/new/<n>.md    sent, not delivered yet
 //   inbox/<name>/open/<n>.md   delivered, not dealt with yet
 //
@@ -26,6 +26,8 @@ export const GONE_MS = 48 * 3_600_000; // a participant unseen this long is remo
 export const UNPICKED_MS = 10 * 60_000; // the sender is told when an ask wasn't picked up by then
 export const UNANSWERED_MS = 30 * 60_000; // ... and when a picked-up ask has no answer by then
 const RESEND_MS = 10 * 60_000;
+export const MAX_VIA = 3; // an ask is passed on three times at most; then it goes back to its sender
+const RECENT_MS = 6.5 * 3_600_000; // who takes a passed ask was seen this recently (an idle card is refreshed every 6 h)
 
 // ask     wants an answer; stays in the recipient's inbox until it has one
 // answer  the answer; stays until it was dealt with (done, or the next message in the thread)
@@ -54,7 +56,8 @@ export const line1 = (s, max = 120) => {
 const DATE_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/;
 const isDate = (v) => typeof v === "string" && DATE_RE.test(v) && !Number.isNaN(Date.parse(v));
 
-const HEADERS = ["n", "kind", "from", "to", "re", "thread", "hop", "at", "subject", "branch", "head", "pickedAt"];
+// via: who passed an ask on to its holder, oldest first (pass).
+const HEADERS = ["n", "kind", "from", "to", "re", "thread", "hop", "at", "subject", "branch", "head", "pickedAt", "via"];
 
 export function format(m) {
   const head = HEADERS.filter((k) => m[k] !== undefined && m[k] !== null).map((k) => `${k}: ${JSON.stringify(m[k])}`);
@@ -83,6 +86,7 @@ export function parse(text) {
   if (!int(out.hop)) out.hop = 1;
   if (!isDate(out.pickedAt)) delete out.pickedAt;
   for (const k of ["branch", "head"]) if (typeof out[k] !== "string") delete out[k];
+  if (out.via !== undefined && !(Array.isArray(out.via) && out.via.length <= MAX_VIA && out.via.every((v) => NAME_RE.test(v)))) delete out.via;
   out.subject = line1(out.subject);
   return out;
 }
@@ -99,7 +103,11 @@ export function state(files) {
     try {
       const c = JSON.parse(text);
       if (c?.name !== name || !isDate(c.seenAt) || typeof c.epoch !== "string") continue;
-      agents.set(name, { ...c, tool: line1(c.tool, 20), by: line1(c.by, 40), pausedAt: isDate(c.pausedAt) ? c.pausedAt : undefined });
+      const pausedAt = isDate(c.pausedAt) ? c.pausedAt : undefined;
+      // Why it takes no work: its human is away (no why), or "usage": it reached its usage limit,
+      // until pausedUntil (when that resets, if known).
+      const usage = Boolean(pausedAt) && c.pausedWhy === "usage";
+      agents.set(name, { ...c, tool: line1(c.tool, 20), by: line1(c.by, 40), pausedAt, pausedWhy: usage ? "usage" : undefined, pausedUntil: usage && isDate(c.pausedUntil) ? c.pausedUntil : undefined });
     } catch {
       // not a card
     }
@@ -343,6 +351,87 @@ export function done(files, { from, epoch, now, ns, drop = false }) {
   return d.result(`${from} cleared ${[...cleared, ...withdrawn.map((w) => w.n)].map((n) => `#${n}`).join(", ")}`, { cleared, withdrawn, open });
 }
 
+// Why a participant can't take an ask m that `from` passes on, or "" when it can.
+function cantTake(st, m, name, { from, now }) {
+  const c = st.agents.get(name);
+  if (!c) return "not here";
+  if (name === from) return "that is you";
+  if (c.tool === "human") return "a person";
+  if (name === m.from) return "it sent it";
+  if ((m.via ?? []).includes(name)) return "it passed it on before";
+  if (c.pausedAt) return c.pausedWhy === "usage" ? "it reached its usage limit" : "its human is away";
+  if (!(ms(now) - ms(c.seenAt) <= RECENT_MS)) return `not seen for ${mins(c.seenAt, now)}`;
+  return "";
+}
+
+// Who takes an ask that `from` passes on: `to` (asked for by name), else `prefer` (the holder's
+// setting), when it can; else the agent with the fewest asks (load: asks given to each in the same
+// pass), the first name on a tie; else nobody. { name, skipped: [{ name, why }] }.
+export function pickReceiver(st, m, { from, to = null, prefer = null, now, load = new Map() }) {
+  const skipped = [];
+  for (const name of [...new Set([to, prefer])]) {
+    if (!name) continue;
+    const why = cantTake(st, m, name, { from, now });
+    if (!why) return { name, skipped };
+    skipped.push({ name, why });
+  }
+  const asks = (name) => st.messages.filter((x) => x.owner === name && x.kind === "ask").length + (load.get(name) ?? 0);
+  const can = [...st.agents.keys()].filter((name) => !cantTake(st, m, name, { from, now }));
+  can.sort((a, b) => asks(a) - asks(b) || (a < b ? -1 : 1));
+  return { name: can[0] ?? null, skipped };
+}
+
+// Passes asks this participant holds on to others, each with a note of where it got to (body: a text,
+// or a function of the ask). The ask keeps its number, so its sender's done, re and overdue go on
+// working; its sender gets a note. Nobody to take one, or passed on MAX_VIA times already: it goes
+// back to its sender as not done, with the note. A sender that left too: it stays (kept). It costs no
+// send: it has to work for an agent that is spent. With why "usage" the same commit marks the card.
+export function pass(files, { from, epoch, now, ns, to = null, prefer = null, body, why = null, until = null, branch, head }) {
+  const d = new Draft(files, { by: from, now });
+  const card = d.me(epoch);
+  const msgs = [...new Set(ns)].map((n) => {
+    const m = boxOf(d.st, from).find((x) => x.n === n);
+    if (!m) fail(EXIT.PRECONDITION, `#${n} is not in your inbox. collab inbox lists what is.`);
+    if (m.kind !== "ask") fail(EXIT.PRECONDITION, `#${n} is ${m.kind === "answer" ? "an answer" : `a ${m.kind}`}: only an ask is passed on.`);
+    return m;
+  });
+  if (!msgs.length) return { changes: new Map(), message: "", by: from, result: { passed: [], back: [], kept: [], open: boxOf(d.st, from).filter((x) => x.box === "open").length } };
+  const load = new Map();
+  const passed = [];
+  const back = [];
+  const kept = [];
+  const where = branch ? `, its work is on ${branch}${head ? ` at ${head}` : ""}` : "";
+  for (const m of msgs) {
+    const note = `--- passed on by ${from}${why === "usage" ? " (usage limit)" : ""}${where} ---\n${typeof body === "function" ? body(m) : body}`;
+    const full = (m.via ?? []).length >= MAX_VIA;
+    const pick = full ? { name: null, skipped: [] } : pickReceiver(d.st, m, { from, to, prefer, now, load });
+    if (pick.name) {
+      const { owner, box, pickedAt, ...rest } = m;
+      d.drop(m);
+      d.put(msgPath(pick.name, "new", m.n), format({ ...rest, to: [pick.name], at: now, via: [...(m.via ?? []), from], body: `${m.body}\n\n${note}` }));
+      load.set(pick.name, (load.get(pick.name) ?? 0) + 1);
+      if (d.st.agents.has(m.from)) {
+        d.send(m.from, { kind: "note", re: m.n, thread: m.thread, hop: m.hop, subject: `Passed on: ${m.subject}`, body: `#${m.n} passed from ${from} to ${pick.name}${why === "usage" ? `: ${from} reached its usage limit` : ""}. The answer comes to you as before.` });
+      }
+      d.trailers.add(`Collab-Passed: ${m.n}`);
+      passed.push({ n: m.n, to: pick.name, skipped: pick.skipped });
+    } else if (d.st.agents.has(m.from)) {
+      d.drop(m);
+      const reason = full ? `it was passed on ${MAX_VIA} times already` : "nobody else can take it now";
+      d.send(m.from, { kind: "answer", re: m.n, thread: m.thread, hop: m.hop, subject: `Not done: ${m.subject}`, body: `${from}${why === "usage" ? " reached its usage limit and" : ""} could not pass your #${m.n} on: ${reason}. Nobody is working on it now. Its note:\n\n${note}` });
+      back.push({ n: m.n, to: m.from });
+    } else {
+      kept.push(m.n);
+    }
+  }
+  const gone = new Set([...passed.map((p) => p.n), ...back.map((b) => b.n)]);
+  const open = boxOf(d.st, from).filter((x) => x.box === "open" && !gone.has(x.n)).length;
+  if (!gone.size) return { changes: new Map(), message: "", by: from, result: { passed, back, kept, open } };
+  d.saw(why === "usage" ? { pausedAt: card.pausedAt ?? now, pausedWhy: "usage", pausedUntil: until } : {});
+  const said = [...passed.map((p) => `#${p.n} to ${p.to}`), ...back.map((b) => `#${b.n} back to ${b.to}`), ...kept.map((n) => `#${n} kept`)];
+  return d.result(`${from} passed on ${said.join(", ")}`, { passed, back, kept, open });
+}
+
 // Takes delivery of this inbox's new messages: the ones that fit, whole. `room` counts what
 // render() will print. What didn't fit stays new. With only: "waking", a delivery happens only
 // when something is there that wakes; waiting notes then come along.
@@ -370,12 +459,20 @@ export function claim(files, { name, epoch, now, room = Infinity, only = null, m
   return d.result(`${name} picked up ${got.map((m) => `#${m.n}`).join(", ")}`, { got: got.sort((a, b) => a.n - b.n), left: fresh.length - got.length, st: d.st });
 }
 
-// Says this participant is alive, and whether it stopped taking work until its human is back.
-export function touch(files, { name, epoch, now, paused }) {
+// Says this participant is alive, and whether it stopped taking work: until its human is back, or
+// with why "usage" until its usage limit resets (until, when known). A pause without a why keeps the
+// one the card has.
+export function touch(files, { name, epoch, now, paused, why = null, until = null }) {
   const d = new Draft(files, { by: name, now });
   const card = d.me(epoch);
-  d.saw(paused === undefined ? {} : { pausedAt: paused ? card.pausedAt ?? now : null });
-  return d.result(paused === undefined ? `${name} is here` : paused ? `${name} paused: its human is away` : `${name} is back`, {});
+  let extra = {};
+  if (paused === false) extra = { pausedAt: null, pausedWhy: null, pausedUntil: null };
+  else if (paused) {
+    extra = { pausedAt: card.pausedAt ?? now, ...(card.pausedAt ? {} : { pausedWhy: null, pausedUntil: null }) };
+    if (why) Object.assign(extra, { pausedWhy: why, pausedUntil: until });
+  }
+  d.saw(extra);
+  return d.result(paused === undefined ? `${name} is here` : paused ? `${name} paused: ${why === "usage" ? "it reached its usage limit" : "its human is away"}` : `${name} is back`, {});
 }
 
 // Leaves, or removes a session that died.
@@ -398,7 +495,7 @@ export function overdue(st, name, now, told = {}, { subjects = true } = {}) {
     if (m.from !== name || m.kind !== "ask") continue;
     const stage = told[m.n];
     const card = st.agents.get(m.owner);
-    const seen = card?.pausedAt ? `its human is away, so it takes no more work (since ${ago(card.pausedAt, now)})` : `last seen ${ago(card?.seenAt, now)}`;
+    const seen = !card?.pausedAt ? `last seen ${ago(card?.seenAt, now)}` : card.pausedWhy === "usage" ? `it ${awayText(card, now)}, so it takes no more work until then` : `its human is away, so it takes no more work (since ${ago(card.pausedAt, now)})`;
     const label = subjects ? `#${m.n} (${m.subject})` : `#${m.n}`;
     const sentAt = ms(m.at);
     const rawPicked = m.pickedAt ? ms(m.pickedAt) : sentAt;
@@ -421,6 +518,13 @@ const mins = (from, now) => {
   return m < 60 ? `${m} min` : m < 48 * 60 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} days`;
 };
 export const ago = (at, now) => (at ? `${mins(at, now)} ago` : "never");
+
+// Why a paused participant takes no work, for the others: "its human is away", or "reached its usage
+// limit (resets in 2 h)".
+export function awayText(card, now) {
+  if (card?.pausedWhy !== "usage") return "its human is away";
+  return `reached its usage limit${card.pausedUntil && ms(card.pausedUntil) > ms(now) ? ` (resets in ${mins(now, card.pausedUntil)})` : ""}`;
+}
 
 const TOOL_NAMES = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", opencode: "opencode", human: "a person" };
 export const toolName = (t) => (Object.hasOwn(TOOL_NAMES, t) ? TOOL_NAMES[t] : line1(t, 20) || "unknown tool");

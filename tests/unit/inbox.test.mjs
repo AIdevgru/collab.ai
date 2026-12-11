@@ -548,3 +548,146 @@ test("the open line names a few and counts the rest", () => {
   assert.equal(line.match(/#\d+ ask/g).length, inbox.LISTED);
   assert.match(line, /; and 4 more$/);
 });
+
+describe("passing an ask on", () => {
+  // zoe (a person) asks ann; ann picks it up. bob, cat and dee are agents.
+  function passing() {
+    const w = world("ann", "bob", "cat", "dee");
+    w.do("join", { name: "zoe", tool: "human", by: "zoe", epoch: "e-zoe" });
+    const n = w.ask("zoe", "ann", "Build the parser");
+    w.pick("ann");
+    return { w, n };
+  }
+  const pass = (w, from, ns, o = {}) => w.do("pass", { from, epoch: `e-${from}`, ns, body: "Half done.", ...o });
+  const holder = (w, n) => w.st().messages.find((m) => m.n === n && m.kind === "ask");
+
+  test("it keeps its number, goes to its new holder as new with the note, and its sender hears", () => {
+    const { w, n } = passing();
+    const raw = inbox.pass(w.files, { from: "ann", epoch: "e-ann", now: T0, ns: [n], prefer: "cat", body: "Half done.", why: "usage", until: at(180), branch: "feat/p", head: "abc1234567" });
+    assert.match(raw.message, new RegExp(`^ann passed on #${n} to cat\\n\\n(?:.*\\n)*Collab-Passed: ${n}\\n`));
+    w.files = apply(w.files, raw);
+    assert.deepEqual(raw.result.passed, [{ n, to: "cat", skipped: [] }]);
+    assert.deepEqual([raw.result.back, raw.result.kept, raw.result.open], [[], [], 0]);
+    assert.deepEqual(w.box("ann"), []);
+    const m = holder(w, n);
+    assert.deepEqual([m.owner, m.box, m.from, m.to, m.via, m.pickedAt, m.subject], ["cat", "new", "zoe", ["cat"], ["ann"], undefined, "Build the parser"]);
+    assert.equal(m.body, "Build the parser\n\n--- passed on by ann (usage limit), its work is on feat/p at abc1234567 ---\nHalf done.");
+    const note = inbox.boxOf(w.st(), "zoe").find((x) => x.re === n);
+    assert.deepEqual([note.kind, note.from, note.subject], ["note", "ann", "Passed on: Build the parser"]);
+    assert.equal(note.body, `#${n} passed from ann to cat: ann reached its usage limit. The answer comes to you as before.`);
+    const card = w.st().agents.get("ann");
+    assert.deepEqual([card.pausedAt, card.pausedWhy, card.pausedUntil], [T0, "usage", at(180)]);
+    // The answer comes from the new holder, as to any ask.
+    w.pick("cat");
+    w.do("reply", { from: "cat", epoch: "e-cat", n, body: "Done." });
+    assert.equal(inbox.boxOf(w.st(), "zoe").filter((x) => x.kind === "answer" && x.re === n).length, 1);
+  });
+
+  test("for another reason, the card stays as it is", () => {
+    const { w, n } = passing();
+    pass(w, "ann", [n], { to: "bob" });
+    assert.match(holder(w, n).body, /\n\n--- passed on by ann ---\nHalf done\.$/);
+    assert.match(inbox.boxOf(w.st(), "zoe").find((x) => x.re === n).body, /^#\d+ passed from ann to bob\. The answer/);
+    assert.equal(w.st().agents.get("ann").pausedAt, undefined);
+  });
+
+  test("who takes it: --to, then the setting, then the fewest asks; never a person, a paused one, or one that passed it before", () => {
+    const { w, n } = passing();
+    w.ask("zoe", "bob", "one");
+    w.ask("zoe", "bob", "two");
+    w.ask("zoe", "cat", "three");
+    const st = w.st();
+    const m = holder(w, n);
+    const pick = (o) => inbox.pickReceiver(st, m, { from: "ann", now: T0, ...o });
+    assert.deepEqual(pick({}), { name: "dee", skipped: [] }, "the fewest asks");
+    assert.deepEqual(pick({ to: "bob", prefer: "cat" }), { name: "bob", skipped: [] });
+    assert.deepEqual(pick({ prefer: "cat" }), { name: "cat", skipped: [] });
+    assert.deepEqual(pick({ to: "zoe", prefer: "ann" }), { name: "dee", skipped: [{ name: "zoe", why: "a person" }, { name: "ann", why: "that is you" }] });
+    assert.deepEqual(pick({ to: "nobody" }).skipped, [{ name: "nobody", why: "not here" }]);
+    assert.deepEqual(pick({ load: new Map([["dee", 3]]) }).name, "cat", "asks given in the same pass count");
+    w.do("touch", { name: "dee", epoch: "e-dee", paused: true });
+    w.do("touch", { name: "cat", epoch: "e-cat", paused: true, why: "usage", until: at(60) });
+    const st2 = w.st();
+    assert.deepEqual(inbox.pickReceiver(st2, m, { from: "ann", now: T0, to: "dee", prefer: "cat" }), { name: "bob", skipped: [{ name: "dee", why: "its human is away" }, { name: "cat", why: "it reached its usage limit" }] });
+    assert.equal(inbox.pickReceiver(st2, { ...m, via: ["bob"] }, { from: "ann", now: T0 }).name, null, "bob passed it before");
+  });
+
+  test("unseen for hours: not a taker", () => {
+    const { w, n } = passing();
+    w.now = at(7 * 60);
+    w.do("touch", { name: "ann", epoch: "e-ann" });
+    w.do("touch", { name: "cat", epoch: "e-cat" });
+    const st = w.st();
+    assert.deepEqual(inbox.pickReceiver(st, holder(w, n), { from: "ann", now: w.now, to: "bob" }), { name: "cat", skipped: [{ name: "bob", why: "not seen for 7 h" }] });
+  });
+
+  test("three passes at most; with nobody to take it, it goes back to its sender as not done", () => {
+    const { w, n } = passing();
+    pass(w, "ann", [n], { to: "bob" });
+    w.pick("bob");
+    pass(w, "bob", [n], { to: "cat" });
+    w.pick("cat");
+    pass(w, "cat", [n], { to: "dee" });
+    assert.deepEqual(holder(w, n).via, ["ann", "bob", "cat"]);
+    w.pick("dee");
+    const r = pass(w, "dee", [n], { why: "usage" });
+    assert.deepEqual([r.passed, r.back, r.kept], [[], [{ n, to: "zoe" }], []]);
+    assert.equal(holder(w, n), undefined);
+    const back = inbox.boxOf(w.st(), "zoe").find((x) => x.kind === "answer" && x.re === n);
+    assert.equal(back.subject, "Not done: Build the parser");
+    assert.match(back.body, /^dee reached its usage limit and could not pass your #\d+ on: it was passed on 3 times already\. Nobody is working on it now\. Its note:\n\n--- passed on by dee \(usage limit\) ---\nHalf done\.$/);
+
+    const two = passing();
+    two.w.do("touch", { name: "bob", epoch: "e-bob", paused: true });
+    two.w.do("touch", { name: "cat", epoch: "e-cat", paused: true });
+    two.w.do("touch", { name: "dee", epoch: "e-dee", paused: true });
+    assert.deepEqual(pass(two.w, "ann", [two.n]).back, [{ n: two.n, to: "zoe" }]);
+    assert.match(inbox.boxOf(two.w.st(), "zoe").find((x) => x.kind === "answer").body, /^ann could not pass your #\d+ on: nobody else can take it now\./);
+  });
+
+  test("only an ask in your own inbox; with its sender gone too, it stays", () => {
+    const { w, n } = passing();
+    assert.throws(() => pass(w, "bob", [n]), /is not in your inbox/);
+    const note = w.do("send", { from: "bob", epoch: "e-bob", to: ["ann"], kind: "note", subject: "fyi", body: "fyi" }).sent[0].n;
+    assert.throws(() => pass(w, "ann", [note]), /only an ask is passed on/);
+    assert.throws(() => pass(w, "ann", [n], { epoch: "e-other" }), /no longer is ann/);
+    for (const name of ["bob", "cat", "dee"]) w.do("touch", { name, epoch: `e-${name}`, paused: true });
+    w.files.delete("agents/zoe.json"); // gone without a trace (a leave would have taken the ask back)
+    const r = pass(w, "ann", [n]);
+    assert.deepEqual([r.passed, r.back, r.kept, r.open], [[], [], [n], 1]);
+    assert.equal(holder(w, n).owner, "ann");
+  });
+});
+
+describe("a card that takes no work", () => {
+  test("its human is away, or it reached its usage limit until it resets", () => {
+    const w = world("ann", "bob");
+    w.ask("ann", "bob");
+    w.do("touch", { name: "bob", epoch: "e-bob", paused: true, why: "usage", until: at(125) });
+    const card = w.st().agents.get("bob");
+    assert.deepEqual([card.pausedAt, card.pausedWhy, card.pausedUntil], [T0, "usage", at(125)]);
+    assert.equal(inbox.awayText(card, T0), "reached its usage limit (resets in 2 h)");
+    assert.equal(inbox.awayText(card, at(130)), "reached its usage limit");
+    assert.equal(inbox.awayText({ pausedAt: T0 }, T0), "its human is away");
+    assert.match(inbox.overdue(w.st(), "ann", at(11))[0].text, /it reached its usage limit \(resets in 2 h\), so it takes no more work until then/);
+    // A pause without a why keeps the card's; being back takes all of it off.
+    w.do("touch", { name: "bob", epoch: "e-bob", paused: true });
+    assert.equal(w.st().agents.get("bob").pausedWhy, "usage");
+    w.do("touch", { name: "bob", epoch: "e-bob", paused: false });
+    const raw = JSON.parse(w.files.get("agents/bob.json"));
+    assert.deepEqual(["pausedAt", "pausedWhy", "pausedUntil"].filter((k) => k in raw), []);
+    // A why that isn't ours, or one without a pause, isn't read.
+    w.files.set("agents/bob.json", JSON.stringify({ ...raw, pausedWhy: "usage", pausedUntil: at(5) }));
+    assert.deepEqual([w.st().agents.get("bob").pausedWhy, w.st().agents.get("bob").pausedUntil], [undefined, undefined]);
+    w.files.set("agents/bob.json", JSON.stringify({ ...raw, pausedAt: T0, pausedWhy: "nap", pausedUntil: "soon" }));
+    assert.deepEqual([w.st().agents.get("bob").pausedWhy, w.st().agents.get("bob").pausedUntil], [undefined, undefined]);
+  });
+
+  test("who passed an ask on is a header, and a wrong one is dropped", () => {
+    const m = { n: 3, kind: "ask", from: "ann", to: ["bob"], thread: 3, hop: 1, at: T0, subject: "s", body: "b", via: ["cat", "dee"] };
+    assert.deepEqual(inbox.parse(inbox.format(m)), m);
+    for (const via of ["cat", ["Cat"], ["a", "b", "c", "d"].map((x) => `${x}${x}`), [7]]) {
+      assert.equal(inbox.parse(inbox.format({ ...m, via })).via, undefined, JSON.stringify(via));
+    }
+  });
+});

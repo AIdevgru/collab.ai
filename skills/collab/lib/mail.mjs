@@ -348,10 +348,11 @@ export function look(ctx, { maxAgeMs, timeout, pollTimeout = timeout }) {
 
 export const remoteTrouble = (rec) => readTip(rec.key)?.error ?? null;
 
-// Marks the participant as not taking work until its human is back, or as back.
-export function setPaused(ctx, rec, paused, { budgetMs, lockWaitMs, recordPushCutOff = false } = {}) {
+// Marks the participant as not taking work until its human is back (or, with why "usage", until its
+// usage limit resets at `until`), or as back.
+export function setPaused(ctx, rec, paused, { why = null, until = null, budgetMs, lockWaitMs, recordPushCutOff = false } = {}) {
   return bestEffort(() => {
-    store.write(ctx, (files) => inbox.touch(files, { name: rec.name, epoch: rec.epoch, now: iso(), paused }), { budgetMs, lockWaitMs, recordPushCutOff });
+    store.write(ctx, (files) => inbox.touch(files, { name: rec.name, epoch: rec.epoch, now: iso(), paused, why, until }), { budgetMs, lockWaitMs, recordPushCutOff });
     bestEffort(() => updateRecord(rec.key, rec.name, (r) => { r.paused = paused; }, { waitMs: 200 }));
     return true;
   }, false);

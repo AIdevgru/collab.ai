@@ -10,6 +10,7 @@
     "tests/unit/package.test.mjs": 2,
     "tests/unit/status.test.mjs": 14,
     "tests/unit/store.test.mjs": 7755,
+    "tests/unit/usage.test.mjs": 159,
     "tests/use-cases/collab-between-turns-hook.md.test.mjs": 95645,
     "tests/use-cases/collab-ci-tiers.md.test.mjs": 515,
     "tests/use-cases/collab-install.md.test.mjs": 719,
@@ -17,7 +18,8 @@
     "tests/use-cases/collab-lost-agents.md.test.mjs": 13200,
     "tests/use-cases/collab-safety.md.test.mjs": 44346,
     "tests/use-cases/collab-slow-remotes.md.test.mjs": 227252,
-    "tests/use-cases/collab-status.md.test.mjs": 5582
+    "tests/use-cases/collab-status.md.test.mjs": 5582,
+    "tests/use-cases/collab-usage-limit.md.test.mjs": 8422
   },
   "win32": {
     "tests/unit/cli-small.test.mjs": 1713,
@@ -29,6 +31,7 @@
     "tests/unit/package.test.mjs": 3,
     "tests/unit/status.test.mjs": 21,
     "tests/unit/store.test.mjs": 56584,
+    "tests/unit/usage.test.mjs": 795,
     "tests/use-cases/collab-between-turns-hook.md.test.mjs": 219670,
     "tests/use-cases/collab-ci-tiers.md.test.mjs": 730,
     "tests/use-cases/collab-install.md.test.mjs": 1907,
@@ -36,6 +39,7 @@
     "tests/use-cases/collab-lost-agents.md.test.mjs": 63950,
     "tests/use-cases/collab-safety.md.test.mjs": 265702,
     "tests/use-cases/collab-slow-remotes.md.test.mjs": 323953,
-    "tests/use-cases/collab-status.md.test.mjs": 37990
+    "tests/use-cases/collab-status.md.test.mjs": 37990,
+    "tests/use-cases/collab-usage-limit.md.test.mjs": 42112
   }
 }

@@ -7,6 +7,7 @@
 //   idle    Codex: the same, in a process of its own that the stop hook starts; it wakes the
 //           idle session with `codex queue`
 //   bind    opencode found a join's token in a command's output
+//   tool    Claude Code, after each tool call, only while a participant has a usage limit (usage.mjs)
 //
 // Listening doesn't end while the session lives. A listener that would outlast its tool's timeout
 // renews itself first: one short turn every 20 days, or every day while a session still runs an
@@ -30,11 +31,12 @@ import * as inbox from "./inbox.mjs";
 import { FRAME } from "./inbox.mjs";
 import { BEAT_MS as HEARTBEAT_MS, TOLD_MS, codexAutomation, codexHowTo, held, heldText, isBeat } from "./heartbeat.mjs";
 import { OLD_LISTEN_MS, TIMEOUT_VAR, grownAt, listenTimeoutMs } from "./hookinstall.mjs";
-import { alive, bindPending, clearPushBackoff, freshBudget, home as collabHome, launcher, listenerFile, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readSummary, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
+import { alive, bindPending, clearPushBackoff, freshBudget, home as collabHome, launcher, listenerFile, loadRecord, locksDir, moveSession, participantsOf, pendingFor, readInFlight, readJson, readPushBackoff, readSummary, readTip, records, repoKeys, sessionId, updateRecord, withLock, writeJson, writeTip } from "./machine.mjs";
 import { ROOM, bestEffort, command, deliver, inUsersVoice, look, overdueText, pointer, recover, refresh, setOpen, setPaused, standing } from "./mail.mjs";
 import { ancestor, chain, startedAt } from "./procs.mjs";
 import * as status from "./status.mjs";
 import * as store from "./store.mjs";
+import { limited, usageCheck } from "./usage.mjs";
 
 const PROMPT_MS = 12_000; // prompt hooks have 15 s; all repos together share this deadline
 const PROMPT_LOOK_MS = 6_000; // prompt ls-remote gets at most 6 s; if it answers, the rest may use 12 s
@@ -54,6 +56,8 @@ const TIMERS_MS = 60_000;
 const SUMMARY_MS = 10 * 60_000; // how often the listener brings the status line's summary of the asks up to date
 const RENEW_MS = 10 * 60_000; // a listener renews itself this long before its tool's timeout would end it
 const HOLD_MIN_MS = 5 * 60_000; // Gemini CLI: a turn is held open only when its hook may run this long
+const TOOL_MS = 10_000; // Claude Code's check after a tool call: its entry has 15 s
+const USAGE_MS = 5 * 60_000; // how often a listener reads the usage of a participant with a usage limit
 const summaryOld = (key) => !(Date.parse(iso()) - Date.parse(readSummary(key)?.at) < SUMMARY_MS);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -227,7 +231,7 @@ function check(p, { only, maxAgeMs, deadline, pollTimeout, remind, room, state =
   const due = overdueText(rec, st, { subjects });
   if (due) parts.push(due);
   if (beat) {
-    const asks = held(st, rec.name).filter((m) => !shown.has(m.n));
+    const asks = held(st, rec.name, rec).filter((m) => !shown.has(m.n));
     if (asks.length) {
       parts.push(heldText(rec, asks, iso(), { subjects }));
       for (const m of asks) shown.add(m.n);
@@ -240,7 +244,29 @@ function check(p, { only, maxAgeMs, deadline, pollTimeout, remind, room, state =
     if (line) parts.push(`${FRAME} ${line}. To read one again: ${command(rec)} show N`);
   }
   if (!parts.length) setOpen(rec, box.filter((m) => m.box === "open").length);
+  if (state) state.st = st;
   return parts.join("\n\n");
+}
+
+// The usage limit in a turn (usage.mjs): what a reading means, in collab's own words. Without a
+// limit set it does nothing at all.
+function usageNow(p, deadline, { st = null, canPush = () => true } = {}) {
+  if (!p.rec.usage?.limit) return "";
+  const u = usageCheck(p.rec, {
+    open: () => tryOpen(p.rec), deadline, st, lockWaitMs: HOOK_LOCK_WAIT_MS, recordPushCutOff: true,
+    canPush: (seen) => canPush(seen) && canHookPush(p.rec.key, seen.tip, seen.error) && remaining(deadline) >= DELIVER_MIN_MS,
+  });
+  p.rec = u.rec ?? p.rec;
+  return u.text;
+}
+
+// Claude Code, after each tool call, while a participant has a usage limit (the launcher already
+// stopped where none has): a long turn would otherwise run past the limit before it ends.
+function onTool(tool, input) {
+  const deadline = Date.now() + TOOL_MS;
+  const id = sessionId(tool, input.session_id);
+  if (!id) return "";
+  return each(participantsOf(id).filter((p) => p.rec.usage?.limit), (p) => usageNow(p, deadline));
 }
 
 // What to say about new messages: the messages themselves, taking delivery of them, or, where a hook
@@ -347,8 +373,12 @@ function onPrompt(tool, input, host, pending) {
     const only = !human && inUsersVoice(tool) ? "waking" : null;
     let text = check(p, { only, maxAgeMs: OLD_MS, deadline, pollTimeout: PROMPT_LOOK_MS, remind: true, room, state, pending: local, beat });
     if (beat && state.woke) bestEffort(() => spend(p));
+    const usage = usageNow(p, deadline, { st: state.st ?? null, canPush: () => !state.lockBusy && !state.lookFailed });
+    text = [text, usage].filter(Boolean).join("\n\n");
     if (tool === "codex") text = [text, codexReminder(p, input)].filter(Boolean).join("\n\n");
-    if (human && p.wasPaused && !state.recovered && !state.lockBusy && canHookPush(p.rec.key, state.tip, state.lookFailed || recentError(readTip(p.rec.key))) && remaining(deadline) >= DELIVER_MIN_MS) {
+    // Its human is back, but a card paused for the usage limit stays so until the limit resets.
+    const stillPaused = () => !p.rec.usage || (!limited(p.rec) && loadRecord(p.key, p.name)?.paused === true);
+    if (human && p.wasPaused && !state.recovered && !state.lockBusy && canHookPush(p.rec.key, state.tip, state.lookFailed || recentError(readTip(p.rec.key))) && remaining(deadline) >= DELIVER_MIN_MS && stillPaused()) {
       bestEffort(() => {
         const ctx = tryOpen(p.rec);
         if (ctx) setPaused(ctx, p.rec, false, { budgetMs: remaining(deadline), lockWaitMs: HOOK_LOCK_WAIT_MS, recordPushCutOff: true });
@@ -409,6 +439,14 @@ function onStop(tool, input, host, pending) {
       r.host = host;
     }, { waitMs: Math.min(2000, remaining(deadline)) });
     if (!p.rec) return "";
+    // The usage limit first. Over it, the agent is told once in collab's words (no wake-up is spent:
+    // it is once a limit window), and nothing else keeps its turn going.
+    const usage = usageNow(p, deadline);
+    if (usage) {
+      bestEffort(() => updateRecord(p.key, p.name, (r) => { r.idleAt = null; }));
+      return usage;
+    }
+    if (limited(p.rec)) return "";
     if (broke(p.rec)) {
       pauseIfNeeded(p, deadline);
       return "";
@@ -469,7 +507,9 @@ export const RENEW_TEXT = `${FRAME} Still listening for messages. This line only
 // The listener is also the heartbeat (heartbeat.mjs): once the session has been idle for beatMs while
 // a participant holds an ask, it wakes the session about it. A Codex thread whose app re-prompts it
 // on a schedule has that heartbeat already.
-export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive, pending = null, deadline = null, takeOver = false, beatMs = HEARTBEAT_MS } = {}) {
+//
+// It also reads the usage of a participant with a usage limit, every usageMs (usage.mjs).
+export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive, pending = null, deadline = null, takeOver = false, beatMs = HEARTBEAT_MS, usageMs = USAGE_MS } = {}) {
   const { id, list } = mine(tool, input, host);
   if (!id || !list.length) return "";
   // A listener starts when a turn ends, so the session is idle from now until its next prompt. In
@@ -477,7 +517,7 @@ export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive
   each(list, (p) => { updateRecord(p.key, p.name, (r) => { r.hookAt = iso(); r.host = host; r.idleAt = iso(); }); });
   const slot = takeSlot(id, host, { takeOver });
   if (!slot) return "";
-  const beat = { ms: beatMs, on: !(tool === "codex" && bestEffort(() => codexAutomation(input.session_id)?.status === "ACTIVE", false)) };
+  const beat = { ms: beatMs, usageMs, on: !(tool === "codex" && bestEffort(() => codexAutomation(input.session_id)?.status === "ACTIVE", false)) };
   let until = Infinity;
   try {
     until = (typeof deadline === "function" ? deadline() : deadline) ?? Infinity;
@@ -529,7 +569,7 @@ function attend(p, known, room, pending = null, beat = null) {
   if (!k || k.clone !== rec.clone) {
     const ctx = tryOpen(rec);
     if (!ctx) return "";
-    k = { clone: rec.clone, ctx, tip: undefined, st: null, moved: Date.now(), timers: Date.now(), hookAt: rec.hookAt, retry: false, failAt: null, fetchFailTip: null, fetchFailAt: 0, entriesKey: null, recoverBusy: false, recoverHeld: false };
+    k = { clone: rec.clone, ctx, tip: undefined, st: null, moved: Date.now(), timers: Date.now(), hookAt: rec.hookAt, retry: false, failAt: null, fetchFailTip: null, fetchFailAt: 0, entriesKey: null, recoverBusy: false, recoverHeld: false, usageAt: 0 };
     known.set(p.key, k);
   }
   const entries = readInFlight(rec.key, rec.name);
@@ -578,14 +618,27 @@ function attend(p, known, room, pending = null, beat = null) {
   // The status line's summary of the repo's asks: local git only, so a hanging remote can't hold it.
   if (k.st && (tipChanged || (due && summaryOld(rec.key)))) bestEffort(() => status.refresh(k.ctx, k.tip, k.st));
   // A heartbeat that is due doesn't wait for the timers: local state only, so it is cheap to ask.
-  const beatDue = Boolean(beat?.on && k.st && !broke(rec) && Date.parse(iso()) - Date.parse(rec.idleAt ?? "") >= beat.ms && held(k.st, p.name).length);
-  if (!changed && !due && !nudged && !beatDue) return "";
+  const beatDue = Boolean(beat?.on && k.st && !broke(rec) && Date.parse(iso()) - Date.parse(rec.idleAt ?? "") >= beat.ms && held(k.st, p.name, rec).length);
+  // A usage limit: its usage is read every usageMs, and when a hook of the session ran.
+  const usageDue = Boolean(rec.usage?.limit && k.st && (nudged || elapsed(k.usageAt) >= (beat?.usageMs ?? USAGE_MS)));
+  if (!changed && !due && !nudged && !beatDue && !usageDue) return "";
   const is = standing(k.ctx, rec, k.st, { timeout: 20_000, offline: Boolean(t.error) });
   if (!is.st) {
     if (!is.out) k.retry = true; // look again once the remote answers
     return is.out ?? "";
   }
   k.st = is.st;
+  // Over the limit, the agent is told once (collab's own line, once a limit window, so it costs no
+  // wake-up); told and quiet for a while, the listener passes its asks on itself. Nothing else wakes
+  // it until the limit resets.
+  let latest = rec;
+  if (usageDue) {
+    k.usageAt = Date.now();
+    const u = usageCheck(rec, { open: () => k.ctx, mode: "listen", st: k.st, deadline: Date.now() + STOP_MS, lockWaitMs: HOOK_LOCK_WAIT_MS, recordPushCutOff: true, canPush: () => !t.error && !backingOff });
+    if (u.text) return u.text;
+    latest = u.rec ?? rec;
+  }
+  if (limited(latest)) return "";
   if (broke(rec)) {
     if (!rec.paused && inbox.boxOf(k.st, p.name).some((m) => m.box === "new" && inbox.wakes(m))) {
       if (t.error || backingOff) k.retry = true;
@@ -654,7 +707,7 @@ function attend(p, known, room, pending = null, beat = null) {
   if (overdue) parts.push(overdue);
   const idleFor = Date.parse(iso()) - Date.parse(rec.idleAt ?? "");
   if (!parts.length && beat?.on && idleFor >= beat.ms) {
-    const asks = held(k.st, p.name);
+    const asks = held(k.st, p.name, rec);
     if (asks.length) parts.push(heldText(rec, asks, iso(), { subjects: !usersVoice }));
   }
   if (parts.length) bestEffort(() => spend(p));
@@ -663,7 +716,7 @@ function attend(p, known, room, pending = null, beat = null) {
 
 // ---------------------------------------------------------------------------
 
-const EVENT_NAMES = { claude: { start: "SessionStart", prompt: "UserPromptSubmit" }, codex: { prompt: "UserPromptSubmit" }, gemini: { prompt: "BeforeAgent" } };
+const EVENT_NAMES = { claude: { start: "SessionStart", prompt: "UserPromptSubmit", tool: "PostToolUse" }, codex: { prompt: "UserPromptSubmit" }, gemini: { prompt: "BeforeAgent" } };
 
 // ---------------------------------------------------------------------------
 // Listening that doesn't end
@@ -762,6 +815,7 @@ export async function run(tool, event, input, { host = process.ppid, pending = n
     } else if (event === "start") text = onStart(tool, input, host);
     else if (event === "listen") text = await listen(tool, input, { host, pending: own, deadline: tool === "claude" ? () => claudeDeadline(Date.now(), host) : null });
     else if (event === "bind") mine(tool, input, host);
+    else if (event === "tool") text = onTool(tool, input);
     const out = answer(tool, event, text);
     if (!pending) {
       if (text && (out.stdout || out.stderr)) settleAll(own);

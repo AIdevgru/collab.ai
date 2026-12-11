@@ -32,6 +32,10 @@ const WANT = {
   codex: { UserPromptSubmit: ["prompt"], Stop: ["stop"] },
   gemini: { BeforeAgent: ["prompt"], AfterAgent: ["stop"] },
 };
+// Entries that are there only while something on this machine needs them, put in and taken out by
+// their own command: Claude Code's check after each tool call, for the usage limit (setToolHook). A
+// join or hooks install neither adds nor misses them; one whose program is gone is put in again.
+const EXTRA = { claude: { PostToolUse: ["tool"] } };
 export const HOOK_TOOLS = Object.freeze(["claude", "codex", "gemini", "opencode"]);
 
 // Where each tool keeps its settings, and the folder that says the tool is used here at all.
@@ -241,7 +245,58 @@ function addHooks(data, tool) {
     data.hooks[event] = [...groups, { hooks: missing.map((ev) => entry(tool, ev)) }];
     changed = true;
   }
+  for (const [event, mine] of Object.entries(EXTRA[tool] ?? {})) {
+    const groups = data.hooks?.[event];
+    for (const g of Array.isArray(groups) ? groups : []) {
+      if (!Array.isArray(g?.hooks)) continue;
+      g.hooks.forEach((h, i) => {
+        const ev = ours(h, tool);
+        if (ev && mine.includes(ev) && stale(h)) {
+          g.hooks[i] = entry(tool, ev);
+          changed = true;
+        }
+      });
+    }
+  }
   return { added: changed, grown };
+}
+
+// Puts Claude Code's check after each tool call in (want) or takes it out, leaving collab's other
+// hooks and the backup as they are. It runs on every tool call of every session, so it is there only
+// while a Claude Code participant on this machine has a usage limit. A group without a matcher runs
+// for every tool. { file, status: "installed" | "present" | "removed" | "missing" | "unreadable" }.
+export function setToolHook(want, { home, env, dryRun = false } = {}) {
+  const at = places({ home, env }).claude;
+  if (!want && !existsSync(at.file)) return { file: at.file, status: "missing" };
+  return { file: at.file, ...locked("claude", dryRun, () => {
+    const s = readSettings(at.file);
+    if (s.data.hooks !== undefined && (typeof s.data.hooks !== "object" || s.data.hooks === null || Array.isArray(s.data.hooks))) throw new Error('"hooks" is not an object');
+    const groups = s.data.hooks?.PostToolUse ?? [];
+    if (!Array.isArray(groups)) throw new Error('"hooks.PostToolUse" is not a list');
+    const mine = (h) => ours(h, "claude") === "tool";
+    const has = groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => mine(h) && !stale(h)));
+    if (want && has) return { status: "present" };
+    const keep = [];
+    for (const g of groups) {
+      const rest = Array.isArray(g?.hooks) ? g.hooks.filter((h) => !mine(h)) : null;
+      if (!rest) keep.push(g);
+      else if (rest.length) keep.push(rest.length === g.hooks.length ? g : { ...g, hooks: rest });
+    }
+    if (want) keep.push({ hooks: [entry("claude", "tool")] });
+    else if (keep.length === groups.length && keep.every((g, i) => g === groups[i])) return { status: "missing" };
+    if (keep.length) {
+      s.data.hooks ??= {};
+      s.data.hooks.PostToolUse = keep;
+    } else if (s.data.hooks) {
+      delete s.data.hooks.PostToolUse;
+      if (!Object.keys(s.data.hooks).length) delete s.data.hooks;
+    }
+    if (!dryRun) {
+      mkdirSync(path.dirname(at.file), { recursive: true });
+      writeSettings(at.file, s);
+    }
+    return { status: want ? "installed" : "removed" };
+  }) };
 }
 
 function dropHooks(data, tool) {

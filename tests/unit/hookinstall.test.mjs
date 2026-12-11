@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { AFTER, HOOK_TOOLS, LISTEN_S, TIMEOUT_VAR, hooksStatus, installHooks, listenTimeoutMs, manual, ours, places, shellCommand, uninstallHooks } from "../../skills/collab/lib/hookinstall.mjs";
+import { AFTER, HOOK_TOOLS, LISTEN_S, TIMEOUT_VAR, hooksStatus, installHooks, listenTimeoutMs, manual, ours, places, setToolHook, shellCommand, uninstallHooks } from "../../skills/collab/lib/hookinstall.mjs";
 import { launcher } from "../../skills/collab/lib/machine.mjs";
 
 const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "collab-hooks-")));
@@ -310,4 +310,43 @@ test("a settings file only its user may read stays that way, and so does the bac
   for (const f of [file("claude"), `${file("claude")}.before-collab`]) assert.equal(statSync(f).mode & 0o777, 0o600, f);
   uninstallHooks("claude", opts);
   assert.equal(statSync(file("claude")).mode & 0o777, 0o600);
+});
+
+test("Claude Code's check after each tool call is there only while it is asked for", () => {
+  const mine = () => (json("claude").hooks?.PostToolUse ?? []).flatMap((g) => g.hooks).filter((h) => ours(h, "claude") === "tool");
+  assert.equal(setToolHook(false, opts).status, "missing", "no settings file");
+  assert.equal(installHooks("claude", opts).status, "installed");
+  assert.deepEqual(mine(), [], "a join doesn't put it in");
+  const joined = text("claude");
+  // Someone else's PostToolUse hook stays where it is.
+  const other = { matcher: "Bash", hooks: [{ type: "command", command: "lint" }] };
+  put("claude", JSON.stringify({ ...json("claude"), hooks: { ...json("claude").hooks, PostToolUse: [other] } }, null, 2));
+  const withOther = text("claude");
+  assert.equal(setToolHook(true, opts).status, "installed");
+  assert.deepEqual(json("claude").hooks.PostToolUse[0], other);
+  const group = json("claude").hooks.PostToolUse[1];
+  assert.equal(group.matcher, undefined, "no matcher: every tool");
+  assert.deepEqual(group.hooks, [{ type: "command", command: process.execPath.replaceAll("\\", "/"), args: [launcher(), "hook", "claude", "tool"], timeout: 15 }]);
+  assert.equal(setToolHook(true, opts).status, "present");
+  assert.equal(installHooks("claude", opts).status, "present", "a join leaves it alone");
+  assert.equal(hooksStatus("claude", opts).status, "present");
+  assert.equal(setToolHook(false, opts).status, "removed");
+  assert.equal(text("claude"), withOther, "taken out, the rest is as it was");
+  assert.equal(setToolHook(false, opts).status, "missing");
+  put("claude", joined);
+  setToolHook(true, opts);
+  assert.equal(setToolHook(false, opts).status, "removed");
+  assert.equal(json("claude").hooks.PostToolUse, undefined);
+
+  // One whose node is gone is put in again, by the next join too; uninstall takes it out with the rest.
+  setToolHook(true, opts);
+  const stale = json("claude");
+  stale.hooks.PostToolUse[0].hooks[0].command = path.join(home, "old", "node.exe");
+  put("claude", JSON.stringify(stale));
+  assert.equal(installHooks("claude", opts).status, "installed");
+  assert.equal(mine()[0].command, process.execPath.replaceAll("\\", "/"));
+  assert.equal(uninstallHooks("claude", opts).status, "removed");
+  assert.equal(existsSync(file("claude")) ? json("claude").hooks : undefined, undefined);
+  assert.equal(setToolHook(true, { ...opts, dryRun: true }).status, "installed");
+  assert.equal(existsSync(file("claude")) ? json("claude").hooks : undefined, undefined, "a dry run writes nothing");
 });

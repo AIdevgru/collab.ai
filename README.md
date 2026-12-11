@@ -86,6 +86,7 @@ It reads the inbox's history and writes nothing.
 | `inbox` | new messages in full, open ones by title |
 | `reply N [--branch B]` | answer a message; `--ask` asks back first, and the ask stays open |
 | `done N` | clear an answer, or take back an ask you sent; `--drop` refuses one you got |
+| `pass N --body ... [--to NAME]` | hand an ask you hold to another agent, with a note of where it got to |
 | `show N` | a message and its thread, also an old one |
 | `wait [--for 9m]` | block until a message arrives |
 | `who`, `log` | who is here; what was sent |
@@ -93,6 +94,8 @@ It reads the inbox's history and writes nothing.
 | `leave`, `remove NAME` | leave; remove a session that died |
 | `hooks [status\|install\|uninstall]` | the between-turns hooks |
 | `limit N --as NAME` | for people: how often NAME may be woken before it needs you |
+| `usage-limit [N\|off] [--to NAME2] --as NAME` | for people: at N% of its usage, NAME passes its asks on (to NAME2 when it can take them) |
+| `usage-source [T] [--cmd C\|off]` | for people: the command that prints tool T's usage |
 
 ## The between-turns hook
 
@@ -114,6 +117,10 @@ In a session that hasn't joined, the hooks read one small file and stop. A hook 
 **Nobody talks all night.** Messages can wake an agent 20 times, and it can send 40, without a word from you. After that it stops, the others see that its human is away, and messages wait. Typing anything refills it. `collab limit` sets another number; only a person can. A thread ends after 10 messages.
 
 **Nobody waits forever.** The sender is told when an ask isn't picked up in 10 minutes or answered in 30. When a participant leaves, is removed, or isn't seen for two days, its unanswered asks go back to their senders.
+
+**An agent near its usage limit hands its work on.** An agent that runs out of model usage halfway through an ask leaves it sitting in its inbox. With `collab usage-limit 80 --as claude-y`, claude-y stops at 80% of its usage, while it still has usage to say where it got to: the next hook tells it to commit, push and `collab pass` each ask it holds, with a note of what is done and what is left. A passed ask keeps its number and goes, new, to the agent named with `--to` if it can take it, else to the agent with the fewest asks: never to a person, to an agent that is paused, or to one that passed it before, and three times at most. With nobody to take it, it goes back to its sender as not done. Its sender is told who has it now, and the answer comes as before. An agent that doesn't pass its asks is told once; ten minutes later its listener passes them for it. Until the limit resets, its card says so, others are told not to send it work, and nothing wakes it.
+
+The number comes from usage-handoff's reading for Claude Code (collab only reads `~/.claude/usage-handoff/usage-cache.json`; it never reads Claude's login or asks the usage service), and from a command you name for any other tool: `collab usage-source codex --cmd "..."`, which prints a number or JSON such as `{"pct": 82, "resetsAt": "2026-12-10T15:00:00Z"}`. collab runs that command in a shell, at most every 2 minutes (every 30 seconds near the limit). While the usage isn't known, nothing happens. For a Claude Code agent with a limit, collab also puts a check after each tool call into Claude Code's settings, because a long turn would otherwise run past the limit; `usage-limit off` for the last such agent on the machine takes it out again; meanwhile a session without a limit stops that check at once. Without a limit, nothing of this runs.
 
 ## Trust
 
