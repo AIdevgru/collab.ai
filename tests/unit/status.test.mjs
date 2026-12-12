@@ -204,3 +204,43 @@ describe("words", () => {
     }
   });
 });
+
+describe("an ask passed on", () => {
+  test("keeps its number: waiting at its new holder, passed from the old one, then answered", () => {
+    const w = world("ann", "bob", "cat");
+    w.now = at(1);
+    const n = w.ask("ann", "bob", "Parser");
+    w.now = at(2);
+    w.pick("bob");
+    w.now = at(30);
+    w.do("pass", { from: "bob", epoch: "e-bob", ns: [n], to: "cat", body: "Half done.", why: "usage", until: at(200) });
+    let a = w.asks().get(n);
+    assert.deepEqual(pick(a, "state", "to", "pickedAt", "passed"), { state: "waiting", to: "cat", pickedAt: undefined, passed: [{ from: "bob", to: "cat", at: at(30) }] });
+    const s = summarize(w.asks(), { now: Date.parse(at(31)), since: Date.parse(T0), cards: w.st().agents });
+    const text = render(s, { label: "the last 24 h", verbose: true });
+    assert.match(text, new RegExp(`#${n} ann → cat +Parser +waiting 1 min · passed from bob$`, "m"));
+    assert.match(text, /^ {2}bob \(Claude Code, zoe, seen 1 min ago, reached its usage limit \(resets in 3 h\)\): nothing in this window$/m);
+    const json = toJson(s, { repo: null, tip: null });
+    assert.deepEqual(json.inProgress[0].passed, [{ from: "bob", to: "cat", at: at(30) }]);
+    assert.deepEqual(pick(json.agents.find((g) => g.name === "bob"), "awayWhy", "awayUntil"), { awayWhy: "usage", awayUntil: at(200) });
+    w.now = at(32);
+    w.pick("cat");
+    w.now = at(40);
+    w.do("reply", { from: "cat", epoch: "e-cat", n, body: "Done." });
+    a = w.asks().get(n);
+    assert.deepEqual(pick(a, "state", "to", "closedBy", "sentAt"), { state: "answered", to: "cat", closedBy: "cat", sentAt: at(1) });
+  });
+
+  test("with nobody to take it: not done, because it could not be passed on", () => {
+    const w = world("ann", "bob");
+    w.now = at(1);
+    const n = w.ask("ann", "bob", "Docs");
+    w.pick("bob");
+    w.do("touch", { name: "ann", epoch: "e-ann", paused: true });
+    w.do("pass", { from: "bob", epoch: "e-bob", ns: [n], body: "Not started." });
+    const a = w.asks().get(n);
+    assert.deepEqual(pick(a, "state", "closedBy", "why"), { state: "not done", closedBy: "bob", why: "unpassed" });
+    const s = summarize(w.asks(), { now: Date.parse(at(2)), since: Date.parse(T0), cards: w.st().agents });
+    assert.match(render(s, { label: "the last 24 h", all: true }), new RegExp(`#${n} ann → bob +Docs +not done: bob could not pass it on$`, "m"));
+  });
+});

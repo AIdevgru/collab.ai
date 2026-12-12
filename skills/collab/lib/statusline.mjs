@@ -34,7 +34,7 @@ function asks(key, tip) {
 export function segment(session) {
   return participantsOf(sessionId("claude", session)).map(({ key, name, rec }) => {
     const t = readTip(key);
-    const more = [rec.open ? `${rec.open} open` : "", rec.paused ? "paused" : "", t?.error ? "offline" : ""].filter(Boolean);
+    const more = [rec.open ? `${rec.open} open` : "", rec.usage?.over ? "usage limit" : rec.paused ? "paused" : "", t?.error ? "offline" : ""].filter(Boolean);
     const team = asks(key, t?.tip ?? null);
     return `(collab ${[name, ...more].join(", ")}${team ? ` · ${team}` : ""})`;
   }).join(" ");

@@ -8,14 +8,15 @@ import { duration, list, parseArgs } from "./args.mjs";
 import { iso } from "./clock.mjs";
 import { CollabError, EXIT, fail, isCollabError } from "./errors.mjs";
 import { git } from "./git.mjs";
-import { AFTER, HOOK_TOOLS, hooksStatus, installHooks, manual, uninstallHooks } from "./hookinstall.mjs";
+import { AFTER, HOOK_TOOLS, hooksStatus, installHooks, manual, setToolHook, uninstallHooks } from "./hookinstall.mjs";
 import * as inbox from "./inbox.mjs";
-import { ago, line1, toolName } from "./inbox.mjs";
-import { NAME_RE, TOOLS, addPending, bindSession, dropInFlight, dropPending, envSessions, envTools, envVarOf, freshBudget, home, isAgentEnv, loadRecord, loadSession, readInFlight, records, saveRecord, updateRecord } from "./machine.mjs";
+import { ago, awayText, line1, toolName } from "./inbox.mjs";
+import { NAME_RE, TOOLS, addPending, bindSession, dropInFlight, dropPending, envSessions, envTools, envVarOf, freshBudget, home, isAgentEnv, loadRecord, loadSession, readInFlight, records, saveRecord, setUsageCommand, updateRecord, usageCommands, usageLimited } from "./machine.mjs";
 import { codexAutomation, codexHowTo, held, heldText } from "./heartbeat.mjs";
-import { bestEffort, command, deliver, forget, overdueText, recover, refresh, remoteTrouble, repoName, setOpen, standing } from "./mail.mjs";
+import { bestEffort, command, deliver, forget, overdueText, recover, refresh, remoteTrouble, repoName, setOpen, setPaused, standing } from "./mail.mjs";
 import * as status from "./status.mjs";
 import * as store from "./store.mjs";
+import { CMD_MS, handoffHome, parseReading, readUsage, runCommand, usageCheck } from "./usage.mjs";
 import { VERSION } from "./version.mjs";
 
 const CLI_ROOM = 24_000; // tools cut a command's output at about 30,000 characters
@@ -40,6 +41,8 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
   collab reply N --ask --body ...                ask back first; the ask stays open
   collab done N... [--drop]                      clear an answer, or take back an ask you sent;
                                                  --drop refuses an ask somebody sent you
+  collab pass N... --body ... [--to NAME]        pass asks you hold on to another agent, with
+                                                 what is done and what is left
   collab show N                                  a message and its thread, also old ones
   collab wait [--for 9m]                         block until a message arrives
   collab who | log                               who is here | what was sent
@@ -49,6 +52,10 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
   collab leave | remove NAME                     leave | remove a session that died
   collab hooks [status|install|uninstall] [T]    the between-turns hooks
   collab limit N --as NAME                       (people only) wake-ups before NAME needs its human
+  collab usage-limit [N|off] [--to NAME2] --as NAME
+                                                 (people only) at N% of its usage, NAME passes
+                                                 its asks on, to NAME2 when it can take them
+  collab usage-source [T] [--cmd C | off]        (people only) the command that prints T's usage
 
 T is one of ${TOOLS.join(", ")}.`;
 
@@ -227,7 +234,48 @@ const spendSend = (rec) => updateRecord(rec.key, rec.name, (r) => {
   r.budget.sends -= 1;
 });
 
-const cardNote = (card, now) => (card?.pausedAt ? ` Its human is away (since ${ago(card.pausedAt, now)}), so it will not take this until they are back.` : "");
+const cardNote = (card, now) => {
+  if (!card?.pausedAt) return "";
+  if (card.pausedWhy === "usage") return ` It ${awayText(card, now)}, so it will not take this until then.`;
+  return ` Its human is away (since ${ago(card.pausedAt, now)}), so it will not take this until they are back.`;
+};
+
+// The others' view of a participant that takes no work: "its human is away (since 5 min ago)", or
+// "reached its usage limit (resets in 2 h)".
+const awayNote = (card, now) => (card.pausedWhy === "usage" ? awayText(card, now) : `its human is away (since ${ago(card.pausedAt, now)})`);
+
+// The usage limit, said by a command (an agent without hooks hears it no other way): what a reading
+// means, once.
+function usageSay(ctx, rec, io, st = null) {
+  if (!rec?.usage?.limit) return "";
+  const u = usageCheck(rec, { open: () => ctx, env: io.env, st });
+  if (u.text) io.out(u.text);
+  return u.text;
+}
+
+// Its card takes work again, if the usage limit had paused it.
+function backFromUsage(ctx, rec) {
+  const card = bestEffort(() => inbox.state(store.read(ctx).files).agents.get(rec.name), null);
+  if (card?.pausedWhy === "usage") setPaused(ctx, rec, false);
+}
+
+// Where a participant's usage comes from, in words.
+function usageSource(rec, env) {
+  if (env.COLLAB_USAGE_CMD) return "the command in COLLAB_USAGE_CMD";
+  const cmd = usageCommands()[rec.tool];
+  if (cmd) return `the command ${JSON.stringify(cmd)} (collab usage-source ${rec.tool})`;
+  if (rec.tool === "claude") return `usage-handoff's reading (${path.join(handoffHome(env), "usage-cache.json")})`;
+  return null;
+}
+
+const percent = (n) => `${Math.floor(n)}%`;
+const resets = (at) => (at ? `, resets ${at.slice(0, 16).replace("T", " ")} UTC` : "");
+
+function usageNowText(rec, env) {
+  const r = readUsage(rec, { env });
+  if (!r) return "Now: not known. Until it is, nothing is passed on.";
+  return `Now: ${percent(r.pct)}${resets(r.resetsAt)}${r.pct >= rec.usage.limit ? ", over the limit" : ""}.`;
+}
 
 // A Codex session id is codex-<thread>; the app's automations name the thread.
 const threadOf = (session) => (typeof session === "string" && session.startsWith("codex-") ? session.slice("codex-".length) : null);
@@ -292,7 +340,7 @@ const COMMANDS = {
       dropPending(ctx.key, name);
     } else if (tool !== "human") out.push(`Your tool gives its shell no session id, so every collab command you run starts with: ${command(rec)}`);
     if (!id && (HOOK_TOOLS.includes(tool) || envVarOf(tool))) out.push(`(${addPending(ctx.key, name, tool)}: your tool's hook finds this line and knows that this session is ${name}.)`);
-    out.push(r.others.length ? `Here: ${r.others.map((c) => `${c.name} (${toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? ", its human is away" : ""})`).join("; ")}` : "Nobody else is here yet.");
+    out.push(r.others.length ? `Here: ${r.others.map((c) => `${c.name} (${toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, ${c.pausedWhy === "usage" ? awayText(c, now) : "its human is away"}` : ""})`).join("; ")}` : "Nobody else is here yet.");
     if (r.gone.length) out.push(`Removed, unseen for two days: ${r.gone.join(", ")}`);
     out.push("Others join from a clone of this repo: /collab in Claude Code, Gemini CLI and opencode, $collab in Codex.");
     if (isPublic) out.push("This repo is public: anyone can read the messages. Write nothing in them that isn't for everyone.");
@@ -364,9 +412,32 @@ const COMMANDS = {
     for (const w of r.withdrawn) io.out(`Took #${w.n} back from ${w.to}.${w.started ? " It had been picked up, so they are told to stop; look for a branch before you give it to someone else." : ""}`);
   },
 
+  // Passes asks on with a note of where they got to (inbox.pass). It costs no send: it has to work
+  // for an agent that is spent, or over its usage limit.
+  pass(ctx, { pos, flags }, io) {
+    const rec = whoAmI(ctx, io, flags);
+    const ns = pos.map((p) => number(p, "pass"));
+    if (!ns.length) fail(EXIT.PRECONDITION, `which one? ${command(rec)} pass N --body "what is done, what is left, and on which branch"`);
+    if (flags.body === undefined && flags["body-file"] === undefined) fail(EXIT.PRECONDITION, `say where it got to, for whoever takes it: ${command(rec)} pass ${ns[0]} --body "what is done, what is left, and on which branch"`);
+    const body = inbox.checkBody(readBody(flags, [], io));
+    if (flags.to !== undefined && (typeof flags.to !== "string" || !NAME_RE.test(flags.to))) fail(EXIT.PRECONDITION, `--to needs a participant's name (${command(rec)} who lists them)`);
+    const where = whereAmI(ctx, io);
+    const over = Boolean(rec.usage?.over);
+    const r = store.write(ctx, (files) => inbox.pass(files, {
+      from: rec.name, epoch: rec.epoch, now: iso(), ns, to: flags.to ?? null, prefer: rec.usage?.to ?? null, body,
+      why: over ? "usage" : null, until: over ? rec.usage.resetsAt ?? null : null, ...where.stamp,
+    }));
+    setOpen(rec, r.open);
+    for (const p of r.passed) io.out(`Passed #${p.n} to ${p.to}.${p.skipped.length ? ` Not to ${p.skipped.map((s) => `${s.name} (${s.why})`).join(", ")}.` : ""}`);
+    for (const b of r.back) io.out(`Nobody else can take #${b.n} now, so it went back to ${b.to} as not done, with your note.`);
+    for (const n of r.kept) io.out(`#${n} stays with you: nobody else can take it, and whoever sent it left the collab. Tell your user.`);
+    if (where.unpushed) io.out(`Your branch ${where.unpushed} has commits that aren't pushed: nobody else can see them. Push it now.`);
+  },
+
   inbox(ctx, { flags }, io) {
     const rec = whoAmI(ctx, io, flags);
-    showInbox(ctx, rec, io, { always: true });
+    const st = showInbox(ctx, rec, io, { always: true });
+    usageSay(ctx, rec, io, st);
   },
 
   show(ctx, { pos }, io) {
@@ -386,6 +457,12 @@ const COMMANDS = {
     const human = rec.tool === "human";
     const b = rec.budget ?? freshBudget(rec.limit);
     if (!human && b.wakes <= 0) fail(EXIT.PRECONDITION, "you have waited and been woken often enough without your user. Stop here and tell them where things stand; messages wait until they write to you.");
+    // Over its usage limit, an agent hears that first, and waits for nothing: no message reaches it
+    // until the limit resets.
+    if (!human && rec.usage?.limit) {
+      if (usageSay(ctx, rec, io)) return;
+      if (loadRecord(rec.key, rec.name)?.usage?.over) return void io.out(`You are over your usage limit, so no message reaches you until it resets. Pass on any ask you still hold (${command(rec)} pass N --body "..."), tell your user where things stand, and end your turn.`);
+    }
     const FAIL_MS = 30_000;
     const LOOK_MIN_MS = 3000;
     const elapsed = (at) => { const d = Date.now() - at; return d < 0 ? Infinity : d; };
@@ -503,7 +580,7 @@ const COMMANDS = {
           if (hasWaiting || recoverBusy) fail(EXIT.ENV, "could not take delivery of waiting messages; run collab inbox");
           // The heartbeat of a tool without a hook: a long wait that ends while the agent holds an ask
           // says so, and costs a wake-up like any other.
-          const asks = !human && st && Date.now() - started >= io.quietWaitMs ? held(st, rec.name) : [];
+          const asks = !human && st && Date.now() - started >= io.quietWaitMs ? held(st, rec.name, loadRecord(rec.key, rec.name) ?? rec) : [];
           if (asks.length) return void io.out(heldText(rec, asks, iso()));
           quiet = true;
           return void io.out(`No message in ${flags.for ?? "9m"}.${human || IDLE[rec.tool] ? "" : `\nTo keep listening, run it again: ${command(rec)} wait --for 9m`}`);
@@ -532,7 +609,7 @@ const COMMANDS = {
       const box = inbox.boxOf(st, c.name);
       const waiting = box.filter((m) => m.box === "new").length;
       const open = box.filter((m) => m.box === "open");
-      io.out(`${c.name}${c.name === rec?.name ? " (you)" : ""}: ${toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, its human is away (since ${ago(c.pausedAt, now)})` : ""}; ${waiting} waiting, ${open.length} open${open.length ? ` (${open.map((m) => `#${m.n}`).join(", ")})` : ""}`);
+      io.out(`${c.name}${c.name === rec?.name ? " (you)" : ""}: ${toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, ${awayNote(c, now)}` : ""}; ${waiting} waiting, ${open.length} open${open.length ? ` (${open.map((m) => `#${m.n}`).join(", ")})` : ""}`);
     }
     if (rec) io.out(notes(rec, io).join("\n"));
   },
@@ -593,7 +670,72 @@ const COMMANDS = {
     updateRecord(rec.key, rec.name, (r) => { r.limit = n; r.budget = freshBudget(n); });
     io.out(`${rec.name} may be woken ${n} times and send ${2 * n} messages before it needs a word from its human.`);
   },
+
+  // The usage limit (usage.mjs): at N% of its usage, an agent passes its asks on.
+  "usage-limit"(ctx, { pos, flags }, io) {
+    if (isAgentEnv(io.env)) fail(EXIT.PRECONDITION, "only a person sets a usage limit, in a terminal of their own: it decides when an agent hands its work to others.");
+    const rec = whoAmI(ctx, io, flags);
+    if (rec.tool === "human") fail(EXIT.PRECONDITION, `${rec.name} is a person; a usage limit is for an agent: collab usage-limit 80 --as NAME`);
+    const [arg] = pos;
+    if (arg === undefined) {
+      if (!rec.usage?.limit) return void io.out(`${rec.name} has no usage limit. To set one: ${command(null)} usage-limit 80 --as ${rec.name}`);
+      const from = usageSource(rec, io.env);
+      io.out(`${rec.name} passes its asks on at ${rec.usage.limit}% of its usage${rec.usage.to ? `, to ${rec.usage.to} when it can take them` : ""}. Its usage comes from ${from ?? "nowhere yet"}.`);
+      return void io.out(from ? usageNowText(rec, io.env) : `Tell collab how to read it: ${command(null)} usage-source ${rec.tool} --cmd "..."`);
+    }
+    if (arg === "off") {
+      const had = Boolean(rec.usage);
+      const r = updateRecord(rec.key, rec.name, (x) => { delete x.usage; }) ?? rec;
+      backFromUsage(ctx, r);
+      const tool = rec.tool === "claude" && !usageLimited("claude") ? setToolHook(false, { env: io.env }) : null;
+      io.out(had ? `${rec.name} has no usage limit now.` : `${rec.name} had no usage limit.`);
+      if (tool?.status === "removed") io.out(`No Claude Code participant on this machine has one, so the check after each tool call is out of ${tool.file} again.`);
+      return;
+    }
+    const n = /^(\d{1,2})%?$/.exec(String(arg))?.[1];
+    if (!n || !(Number(n) >= 1 && Number(n) <= 99)) fail(EXIT.PRECONDITION, `a usage limit is a percentage from 1 to 99, as in: collab usage-limit 80 --as ${rec.name}`);
+    let to = null;
+    if (flags.to !== undefined) {
+      if (typeof flags.to !== "string" || !NAME_RE.test(flags.to)) fail(EXIT.PRECONDITION, "--to needs a participant's name, as in: --to codex-birch");
+      if (flags.to === rec.name) fail(EXIT.PRECONDITION, "--to names who takes the asks: another agent");
+      to = flags.to;
+    }
+    const r = updateRecord(rec.key, rec.name, (x) => { x.usage = { limit: Number(n), ...(to ? { to } : {}) }; }) ?? rec;
+    // A new setting starts afresh (the line above dropped the old readings' marks): the next reading
+    // decides, and pauses the card again if the agent is still over.
+    backFromUsage(ctx, r);
+    io.out(`${rec.name} passes its asks on at ${n}% of its usage, to ${to ? `${to} when it can take them, else to another agent` : "another agent"}. To turn it off: ${command(null)} usage-limit off --as ${rec.name}`);
+    const from = usageSource(r, io.env);
+    io.out(from ? `Its usage comes from ${from}. ${usageNowText(r, io.env)}` : `collab can't read ${toolName(rec.tool)}'s usage yet, so nothing happens until you tell it how: ${command(null)} usage-source ${rec.tool} --cmd "<a command that prints the percentage used>"`);
+    if (rec.tool === "claude") {
+      const h = setToolHook(true, { env: io.env });
+      if (h.status === "installed") io.out(`Claude Code now runs a check after each tool call (in ${h.file}), so a long turn stops at the limit. ${AFTER.claude}`);
+      else if (h.status === "unreadable") io.out(`Could not put the check after each tool call into ${h.file} (${h.why}), so the limit is checked only between turns.`);
+    }
+  },
 };
+
+// collab usage-source [TOOL] [--cmd "C" | off]: how this machine reads a tool's usage. Needs no repo.
+function usageSourceCommand({ pos, flags }, io) {
+  if (isAgentEnv(io.env)) fail(EXIT.PRECONDITION, "only a person sets where an agent's usage comes from, in a terminal of their own.");
+  const tools = TOOLS.filter((t) => t !== "human");
+  const [tool, what] = pos;
+  const show = (t) => {
+    const cmd = usageCommands()[t];
+    return `${toolName(t)}: ${cmd ? `the command ${JSON.stringify(cmd)}` : t === "claude" ? `usage-handoff's reading (${path.join(handoffHome(io.env), "usage-cache.json")})` : "none"}`;
+  };
+  if (tool === undefined) return void io.out(tools.map(show).join("\n"));
+  if (!tools.includes(tool)) fail(EXIT.PRECONDITION, `collab usage-source takes one of: ${tools.join(", ")}`);
+  if (what === "off" || flags.cmd === "off") {
+    if (!setUsageCommand(tool, null)) fail(EXIT.CONTENTION, "another collab is changing it; run the command again");
+    return void io.out(`${show(tool)}${tool === "claude" ? "" : ". collab can't read its usage now, so a usage limit does nothing for it."}`);
+  }
+  if (flags.cmd === undefined) return void io.out(show(tool));
+  if (typeof flags.cmd !== "string" || !flags.cmd.trim()) fail(EXIT.PRECONDITION, `--cmd needs a command that prints the percentage used, as a number or JSON {"pct": 82, "resetsAt": "<time>"}`);
+  if (!setUsageCommand(tool, flags.cmd.trim())) fail(EXIT.CONTENTION, "another collab is changing it; run the command again");
+  const r = parseReading(runCommand(flags.cmd.trim(), CMD_MS));
+  io.out(`${toolName(tool)}'s usage now comes from ${JSON.stringify(flags.cmd.trim())}. ${r ? `It printed ${percent(r.pct)}${resets(r.resetsAt)}.` : `It printed nothing collab can read just now (a number, or JSON {"pct": 82, "resetsAt": "<time>"}), so it counts as not known: nothing is passed on while it is.`}`);
+}
 
 function number(v, what) {
   const n = /^#?([1-9]\d{0,15})$/.exec(String(v ?? ""))?.[1];
@@ -653,6 +795,7 @@ function showInbox(ctx, rec, io, { always = false } = {}) {
   if (due) extra.push(due);
   if (always) extra.push(...bestEffort(() => notes(rec, io), []));
   if (extra.length) io.out(`${printed ? "\n" : ""}${extra.join("\n\n")}`);
+  return st;
 }
 
 // One look at the asks, as text or JSON, for collab status. It needs no participant: anyone with a
@@ -736,6 +879,7 @@ export async function main(argv, over = {}) {
     if (flags.version === true || cmd === "version") return io.out(`collab ${VERSION}`), 0;
     if (!cmd || flags.help || cmd === "help") return io.out(HELP), 0;
     if (cmd === "hooks") return hooksCommand(args, io);
+    if (cmd === "usage-source") return usageSourceCommand(args, io), 0;
     if (!Object.hasOwn(COMMANDS, cmd)) {
       fail(EXIT.PRECONDITION, REMOVED.has(cmd) ? `collab is an inbox for the whole repo now, so there is no "${cmd}" any more. Join with: ${command(null)} join   (collab help lists the commands)` : `unknown command "${line1(cmd, 40)}". collab help lists the commands.`);
     }

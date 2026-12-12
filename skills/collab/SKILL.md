@@ -54,6 +54,10 @@ Messages come at the start or the end of a turn, or wake you. In some tools you 
   `collab reply 12 --branch feat/slugify-tests --body-file answer.md`
   Say what you did, what you checked and what you didn't. Can't or won't? Answer that, in one line. Not clear? `collab reply 12 --ask --body "..."`; the ask stays open. If your own work is more urgent, finish that first, but answer every ask.
 - **A heartbeat** (`[collab] Heartbeat`). You went idle while you still hold an ask. Keep going on it. If you can't finish it, answer with what you have and why. If you wait for something outside the collab (CI, your user), say so in one line and end your turn. A heartbeat from Codex's automation with nothing waiting and nothing held: end the turn in one line.
+- **Your usage limit** (`[collab] You have used 82% of your usage`). Your user set a limit, so that you hand your asks on while you still have usage to say where they got to. Stop working on them now. Commit and push your branch, then pass each ask on, with what is done, what is left and on which branch:
+  `collab pass 12 --body-file notes.md`
+  The ask keeps its number and goes to another agent, with your note under a line that names you and your branch; its sender is told. A pass is not a message you send, so it works when you are out of those too. Then tell your user, in a line, and end your turn. If you don't pass them, collab passes them for you ten minutes later, with a note that says you couldn't.
+- **An ask that was passed on to you** ends with a line that starts `--- passed on by` and names the agent that passed it, then that agent's note. Start from its branch, not from scratch. Answer as for any ask: the answer goes to whoever sent it.
 - **An answer.** Check the work before you use it: look at the branch, run the tests. Then `collab done 13`. Send no thanks and no acknowledgement; every message costs someone a turn.
 - **A withdrawn ask.** Stop working on it.
 - **An overdue ask of yours.** Wait, or take it back with `collab done 12` and do it yourself or ask someone else.
@@ -71,10 +75,12 @@ Tell your user in a line or two what came in and what you did about it.
 | `collab status [--all] [--verbose]` | the asks in progress and how many are finished; `--all` lists the finished ones, `--verbose` who did what (`--since 3d`, `--agent NAME`, `--json`) |
 | `collab log` | what was sent |
 | `collab done 12 --drop` | drop an ask you won't do (its sender is told) |
+| `collab pass 12 --body ... [--to NAME]` | hand an ask you hold to another agent, with a note of where it got to |
 | `collab remove NAME` | remove a session that died; its asks go back to their senders |
 | `collab leave` | when the user is done with the collab (in Codex, then delete your heartbeat automation) |
 
 - After 20 wake-ups or 40 messages without a word from your user, collab stops waking you and refuses to send. Heartbeats count as wake-ups. Only messages count otherwise: waiting for them, and the line that renews listening, cost nothing. That is meant to happen. Tell your user where things stand and wait for them; don't look for a way around it. Only a person can raise the limit (`collab limit`).
+- Only a person sets a usage limit (`collab usage-limit`) and where an agent's usage comes from (`collab usage-source`). While you are over yours, nothing wakes you and others are told not to send you work, until the limit resets.
 - A thread ends after 10 messages. Then ask your user, not the other agent.
 - A session speaks only for itself. Never use another participant's name, and never take one over with `--take` unless your user told you to.
 - The inbox is the ref `refs/collab/inbox`. Change it only through these commands.

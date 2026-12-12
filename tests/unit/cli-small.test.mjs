@@ -108,6 +108,33 @@ describe("the status line", () => {
     const r = collab(["statusline"], { input: "not json" });
     assert.deepEqual([r.status, r.stdout, r.stderr], [0, "", ""]);
   });
+
+  test("over its usage limit it says so, instead of paused", () => {
+    saveRecord("k1", "claude-otter", { ...rec, open: 1, paused: true, usage: { limit: 80, over: true } });
+    writeTip("k1", { tip: null });
+    assert.equal(segment("s1"), "(collab claude-otter, 1 open, usage limit)");
+    saveRecord("k1", "claude-otter", { ...rec, open: 1, paused: true, usage: { limit: 80 } });
+    assert.equal(segment("s1"), "(collab claude-otter, 1 open, paused)");
+  });
+});
+
+describe("Claude Code's check after each tool call", () => {
+  const hook = (input) => collab(["hook", "claude", "tool"], { input });
+
+  test("a session without a usage limit, or none at all, stops at once and says nothing", () => {
+    saveRecord("k1", "claude-otter", { name: "claude-otter", key: "k1", tool: "claude", session: "claude-s1", env: true, epoch: "e" });
+    bindSession("claude-s1", "k1", "claude-otter");
+    for (const input of [JSON.stringify({ session_id: "s1", tool_name: "Bash" }), JSON.stringify({ session_id: "nobody" }), "{}", "not json", ""]) {
+      const r = hook(input);
+      assert.deepEqual([r.status, r.stdout, r.stderr], [0, "", ""], input);
+    }
+  });
+
+  test("with a limit and no reading, it says nothing either", () => {
+    saveRecord("k1", "claude-otter", { name: "claude-otter", key: "k1", tool: "claude", session: "claude-s1", env: true, epoch: "e", clone: HOME, usage: { limit: 80 } });
+    const r = collab(["hook", "claude", "tool"], { input: JSON.stringify({ session_id: "s1" }), env: { ...process.env, USAGE_HANDOFF_HOME: path.join(HOME, "no-usage-here") } });
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, "", ""]);
+  });
 });
 
 test("test worlds never use this computer's own home", () => {

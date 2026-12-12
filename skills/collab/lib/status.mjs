@@ -52,7 +52,8 @@ export function sinceOf(v, now) {
 
 // The asks that the commits (store.changes, oldest first) show, by number, brought up to date with
 // the inbox as it is now (st): { n, from, to, subject, thread, re?, sentAt, pickedAt?, state,
-// closedAt?, closedBy?, why?, branch?, answer?, askedBack? }.
+// closedAt?, closedBy?, why?, branch?, answer?, askedBack?, passed? }. An ask passed on (inbox.pass)
+// keeps its number: one commit takes it out of one inbox and puts it, new, into another's.
 export function replay(commits, st) {
   const asks = new Map();
   const record = (m, owner) => {
@@ -77,7 +78,13 @@ export function replay(commits, st) {
       if (ch.status !== "D" || ch.msg.kind !== "ask") continue;
       const a = record(ch.msg, ch.owner);
       const moved = parsed.find((x) => x.status === "A" && x.box === "open" && x.n === ch.n && x.owner === ch.owner);
-      if (moved) {
+      const passed = parsed.find((x) => x.status === "A" && x.box === "new" && x.n === ch.n && x.owner !== ch.owner && x.msg.kind === "ask");
+      if (passed) {
+        a.to = passed.owner;
+        a.state = "waiting";
+        delete a.pickedAt;
+        (a.passed ??= []).push({ from: ch.owner, to: passed.owner, at: c.at });
+      } else if (moved) {
         a.state = "working";
         a.pickedAt = moved.msg.pickedAt ?? c.at;
       } else {
@@ -89,6 +96,7 @@ export function replay(commits, st) {
   const held = new Map(st.messages.filter((m) => m.kind === "ask").map((m) => [m.n, m]));
   for (const m of held.values()) {
     const a = record(m, m.owner);
+    a.to = m.owner;
     a.state = m.box === "new" ? "waiting" : "working";
     if (m.box === "open") a.pickedAt = m.pickedAt ?? a.pickedAt;
     for (const k of ["closedAt", "closedBy", "why", "branch", "answer"]) delete a[k];
@@ -116,7 +124,7 @@ function close(a, c, sent) {
   } else if (back?.kind === "answer" || (c.left ?? []).includes(a.to)) {
     a.state = "not done";
     a.closedBy = a.to;
-    a.why = c.subject === `${a.to} left` ? "left" : c.subject.endsWith(` removed ${a.to}`) ? "removed" : / (?:joined|is back)$/.test(c.subject) ? "gone" : "dropped";
+    a.why = c.subject === `${a.to} left` ? "left" : c.subject.endsWith(` removed ${a.to}`) ? "removed" : / (?:joined|is back)$/.test(c.subject) ? "gone" : c.subject.startsWith(`${a.to} passed on `) ? "unpassed" : "dropped";
   } else {
     a.state = "withdrawn";
     a.closedBy = a.from;
@@ -126,8 +134,11 @@ function close(a, c, sent) {
 // ---------------------------------------------------------------------------
 // The view
 
+// A passed ask waits at its new holder from when it was passed on.
+const waitingSince = (a) => a.passed?.at(-1)?.at ?? a.sentAt;
+
 function late(a, now) {
-  if (a.state === "waiting") return now - ms(a.sentAt) > UNPICKED_MS;
+  if (a.state === "waiting") return now - ms(waitingSince(a)) > UNPICKED_MS;
   const picked = ms(a.pickedAt ?? a.sentAt);
   return a.state === "working" && now - (Number.isNaN(picked) ? ms(a.sentAt) : picked) > UNANSWERED_MS;
 }
@@ -145,7 +156,7 @@ export function summarize(asks, { now, since, agent = null, cards = new Map() })
     const did = finished.filter((a) => a.state === "answered" && a.closedBy === name).sort(byNumber);
     const took = did.map((a) => ms(a.closedAt) - ms(a.sentAt)).filter((x) => x >= 0);
     return {
-      name, tool: card?.tool ?? null, by: card?.by || null, here: Boolean(card), seenAt: card?.seenAt ?? null, away: card?.pausedAt ?? null,
+      name, tool: card?.tool ?? null, by: card?.by || null, here: Boolean(card), seenAt: card?.seenAt ?? null, away: card?.pausedAt ?? null, card: card ?? null,
       working: running.filter((a) => a.to === name && a.state === "working"),
       waiting: running.filter((a) => a.to === name && a.state === "waiting"),
       did,
@@ -182,18 +193,23 @@ export function dur(msec) {
   return `${Math.round(m / 1440)} days`;
 }
 
-const WHY = { dropped: "dropped it", left: "left", removed: "was removed", gone: "was gone for two days" };
+const WHY = { dropped: "dropped it", left: "left", removed: "was removed", gone: "was gone for two days", unpassed: "could not pass it on" };
+
+// Why a participant takes no work, from its card: "its human is away", or "reached its usage limit
+// (resets in 2 h)".
+const away = (card, now) => (card?.pausedAt ? inbox.awayText(card, iso(new Date(now))) : "");
+const passedFrom = (a) => (a.passed?.length ? ` · passed from ${a.passed.at(-1).from}` : "");
 
 function detail(a, s) {
   const now = s.now;
   switch (a.state) {
     case "waiting": {
-      const away = s.cards.get(a.to)?.pausedAt ? " · its human is away" : "";
-      return `waiting ${dur(now - ms(a.sentAt))}${a.overdue ? " · not picked up" : ""}${away}`;
+      const why = away(s.cards.get(a.to), now);
+      return `waiting ${dur(now - ms(waitingSince(a)))}${passedFrom(a)}${a.overdue ? " · not picked up" : ""}${why ? ` · ${why}` : ""}`;
     }
     case "working": {
       const back = (a.askedBack ?? []).filter((n) => s.running.some((r) => r.n === n)).map((n) => `#${n}`);
-      return `working ${dur(now - ms(a.pickedAt ?? a.sentAt))}${back.length ? ` · asked back ${back.join(", ")}` : ""}${a.overdue ? " · overdue" : ""}`;
+      return `working ${dur(now - ms(a.pickedAt ?? a.sentAt))}${passedFrom(a)}${back.length ? ` · asked back ${back.join(", ")}` : ""}${a.overdue ? " · overdue" : ""}`;
     }
     case "answered": return `answered in ${dur(ms(a.closedAt) - ms(a.sentAt))}${a.branch ? `: ${line1(a.branch, 60)}` : ""}`;
     case "not done": return `not done: ${a.to} ${WHY[a.why]}`;
@@ -214,7 +230,7 @@ const q = (a) => `"${line1(a.subject, 50)}"`;
 const some = (list, fn) => [...list.slice(0, LISTED).map(fn), ...(list.length > LISTED ? [`and ${list.length - LISTED} more`] : [])];
 
 function agentLines(g, s) {
-  const where = g.here ? `seen ${inbox.ago(g.seenAt, iso(new Date(s.now)))}${g.away ? ", its human is away" : ""}` : "no longer here";
+  const where = g.here ? `seen ${inbox.ago(g.seenAt, iso(new Date(s.now)))}${g.away ? `, ${away(g.card, s.now)}` : ""}` : "no longer here";
   const who = g.here ? `${toolName(g.tool)}${g.by ? `, ${g.by}` : ""}, ${where}` : where;
   const tally = [
     g.did.length ? `did ${g.did.length}${g.averageMs !== null ? ` (${dur(g.averageMs)} on average)` : ""}` : "",
@@ -253,7 +269,7 @@ export function render(s, { repo = null, label, all = false, verbose = false }) 
 const plain = (a) => ({
   n: a.n, from: a.from, to: a.to, subject: a.subject, state: a.state, sentAt: a.sentAt, pickedAt: a.pickedAt ?? null,
   closedAt: a.closedAt ?? null, closedBy: a.closedBy ?? null, why: a.why ?? null, branch: a.branch ?? null, answer: a.answer ?? null,
-  re: a.re ?? null, askedBack: a.askedBack ?? [], overdue: Boolean(a.overdue),
+  re: a.re ?? null, askedBack: a.askedBack ?? [], overdue: Boolean(a.overdue), passed: a.passed ?? [],
 });
 
 export function toJson(s, { repo, tip, offline = null }) {
@@ -263,7 +279,7 @@ export function toJson(s, { repo, tip, offline = null }) {
     inProgress: s.running.map(plain),
     finished: s.finished.map(plain),
     agents: s.agents.map((g) => ({
-      name: g.name, tool: g.tool, by: g.by, here: g.here, seenAt: g.seenAt, away: g.away,
+      name: g.name, tool: g.tool, by: g.by, here: g.here, seenAt: g.seenAt, away: g.away, awayWhy: g.card?.pausedWhy ?? null, awayUntil: g.card?.pausedUntil ?? null,
       working: g.working.map((a) => a.n), waiting: g.waiting.map((a) => a.n), did: g.did.map((a) => a.n), notDone: g.notDone.map((a) => a.n), asked: g.asked.map((a) => a.n),
       averageMinutes: g.averageMs === null ? null : Math.round(g.averageMs / 60_000),
     })),

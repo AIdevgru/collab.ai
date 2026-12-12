@@ -27,8 +27,10 @@ export const TOLD_MS = 6 * 3_600_000; // a Codex thread without its automation i
 export const isBeat = (prompt) => String(prompt ?? "").trimStart().startsWith(AUTOMATION_HEAD);
 
 // The asks a participant holds, when nothing it asked others is still open: an idle session with one
-// of these has stopped working on it. One that waits for an answer is woken by the answer.
-export function held(st, name) {
+// of these has stopped working on it. One that waits for an answer is woken by the answer. None for
+// one whose record (rec) says it is over its usage limit: nothing wakes it until that resets.
+export function held(st, name, rec = null) {
+  if (rec?.usage?.over) return [];
   const mine = inbox.boxOf(st, name).filter((m) => m.kind === "ask" && m.box === "open");
   if (!mine.length) return [];
   return st.messages.some((m) => m.from === name && m.kind === "ask" && m.owner !== name) ? [] : mine;
