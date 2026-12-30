@@ -34,7 +34,8 @@ describe("the task queue", () => {
   }
   // Everybody that is alive is seen, as their listeners would do it.
   const alive = async (h, ...list) => { for (const a of list) await withNow(at(h), () => a.join()); };
-  const listenOf = (a, h) => withNow(at(h), () => a.there(() => listen(a.tool, { session_id: a.sid, cwd: a.dir }, { host: process.pid, tickMs: 50, deadline: Date.now() + 2500 })));
+  // It ends when there is something to say, or after ms.
+  const listenOf = (a, h, ms = 2500) => withNow(at(h), () => a.there(() => listen(a.tool, { session_id: a.sid, cwd: a.dir }, { host: process.pid, tickMs: 50, deadline: Date.now() + ms })));
 
   before(async () => {
     w = world();
@@ -194,7 +195,7 @@ describe("the task queue", () => {
     await withNow(at(17), () => zoe.run("task"));
     assert.equal(task("flaky").holder, "claude-otter", "nobody could take it");
     await alive(17.1, codex);
-    const words = await listenOf(codex, 17.2);
+    const words = await listenOf(codex, 17.2, 30_000); // two rounds: it takes the task over, then it hears of it
     assert.equal(task("flaky").holder, "codex-birch");
     assert.match(words, /notice from/, "the listener wakes its new holder");
     const mail = await withNow(at(17.3), () => codex.run("inbox"));
