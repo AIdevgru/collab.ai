@@ -224,3 +224,21 @@ test("8: a long quiet wait is free, a short one costs a wake-up", async () => {
   await runWait(60_000);
   assert.equal(wakes(other), 4, "an agent that polls fast still runs out");
 });
+
+test("9: in a long turn the agent looks into its inbox by itself, and that is free", async () => {
+  const skill = readFileSync(new URL("../../skills/collab/SKILL.md", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const part = /\n## Check your inbox while you work\n([\s\S]*?)\n## /.exec(skill)?.[1] ?? "";
+  for (const re of [/`collab inbox`/, /After each larger step/, /before you push/, /At the latest after 15 minutes/, /Don't repeat it in a loop/]) assert.match(part, re);
+
+  await codex.run("inbox");
+  set(codex, (r) => { r.budget = { wakes: 5, sends: 40 }; });
+  const sent = await claude.run("send", codex.name, "--subject", "Rename the helper", "--body", "Please rename it.");
+  const n = /#(\d+)/.exec(sent)[1];
+  assert.match(await codex.run("inbox"), /Rename the helper/);
+  await claude.run("done", n);
+  const look = await codex.run("inbox");
+  assert.match(look, /withdr|took back|taken back/i, "it hears of it in the middle of its turn");
+  assert.match(look, new RegExp(`#${n}\\b`));
+  assert.doesNotMatch(await codex.run("inbox"), /withdr|took back|taken back/i, "once");
+  assert.equal(wakes(codex), 5, "looking costs no wake-up");
+});
