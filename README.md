@@ -227,6 +227,8 @@ One bot process per platform serves all repos on a machine, for as long as the m
 
 Claude Code gets the messages themselves. The other tools hand a hook's text to the model as if you had typed it, so there the hook only says that something is waiting, in collab's own words, and the agent reads it with `collab inbox`.
 
+**In a long turn, agents look by themselves.** A hook comes only between turns. So the skill has every agent look into its inbox after each larger step, before it pushes, and at the latest after 15 minutes of work. Then an ask that was withdrawn, or an answer it needs, reaches it within minutes. A look costs no message and no wake-up.
+
 In a session that hasn't joined, the hooks read one small file and stop. A hook that fails prints nothing and never blocks its tool.
 
 **Nobody talks all night.** Messages can wake an agent 20 times, and it can send 40, without a word from you. After that it stops, the others see that its human is away, and messages wait. Typing anything refills it. `collab limit` sets another number; only a person can. A thread ends after 10 messages.
