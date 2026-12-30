@@ -1,7 +1,7 @@
 // Use case: tests/use-cases/collab-safety.md
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -825,7 +825,7 @@ test("24: deliveries and recoveries settle only after printing, and live owners 
       try {
         h = spawnPrompt(a);
         if (killIt) {
-          for (let i = 0; i < 200 && pushCount(log) < 2; i++) await sleep(50);
+          for (let i = 0; i < 1200 && pushCount(log) < 2; i++) await sleep(50);
           assert.ok(pushCount(log) >= 2, "must reach setPaused push before kill");
           await sleep(400);
           killProc(h.c);
@@ -872,7 +872,7 @@ test("24: deliveries and recoveries settle only after printing, and live owners 
     let ht;
     try {
       ht = spawnPrompt(t1);
-      for (let i = 0; i < 200 && pushCount(tLog) < 1; i++) await sleep(50);
+      for (let i = 0; i < 1200 && pushCount(tLog) < 1; i++) await sleep(50);
       assert.ok(pushCount(tLog) >= 1, "repo 1 push must land before kill");
       await sleep(1000);
       killProc(ht.c);
@@ -1041,16 +1041,25 @@ test("24: deliveries and recoveries settle only after printing, and live owners 
     // 4f. Timed-out/uncertain deliver keeps entry in delivering/ WITHOUT owner pid/host so another process can recover it immediately.
     await pf.run("send", af.name, "--fyi", "--body", "S7-UNCERTAIN");
     const postHook = path.join(w1.repo.remote, "hooks", "post-receive");
-    writeFileSync(postHook, "#!/bin/sh\nsleep 3\nexit 0\n");
+    const [landed, release, ended] = ["landed", "release", "ended"].map((n) => path.join(HOME, `s7-uncertain.${n}`));
+    const there = async (f, ms) => { for (const end = Date.now() + ms; !existsSync(f) && Date.now() < end;) await sleep(50); return existsSync(f); };
+    writeFileSync(postHook, `#!/bin/sh\necho x > ${q(landed)}\ni=0\nwhile [ ! -f ${q(release)} ] && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done\necho x > ${q(ended)}\nexit 0\n`);
     chmodSync(postHook, 0o755);
     try {
-      assert.throws(() => mail.deliver(store.open(af.dir), af.record(), { budgetMs: 1200 }));
+      // The push has to land before it is cut off. On a busy machine it may not even start in 1.2 s.
+      for (const budgetMs of [1200, 4000, 12_000]) {
+        writeInFlight(kF, af.name, []);
+        assert.throws(() => mail.deliver(store.open(af.dir), af.record(), { budgetMs }));
+        if (await there(landed, 1000)) break;
+      }
+      assert.ok(existsSync(landed), "the push must land");
       const unc = readInFlight(kF, af.name);
       assert.equal(unc.length, 1, "uncertain push must keep entry in delivering/");
       assert.equal(unc[0].pid, undefined, "uncertain push must release owner pid");
       assert.equal(unc[0].host, undefined, "uncertain push must release owner host");
-      await sleep(3200);
     } finally {
+      writeFileSync(release, "");
+      await there(ended, 3200);
       rmSync(postHook, { force: true });
     }
     stale(af);

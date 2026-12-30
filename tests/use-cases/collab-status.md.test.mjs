@@ -44,7 +44,7 @@ test("9: before anything was sent, it says so", async () => {
 
 test("the work: three agents ask each other", async () => {
   await at(-1800, async () => {
-    await claude.join();
+    await claude.join("--as", "claude-otter"); // not a name by chance: that may be claude-birch
     C = claude.name;
     await codex.join("--as", "birch");
     await claude.run("send", "birch", "--subject", "Old cleanup", "--body", "x"); // #1
