@@ -13,7 +13,9 @@ const { Slack, mrkdwn } = await import("../../bots/lib/slack.mjs");
 const { Teams, plain, teamsText } = await import("../../bots/lib/teams.mjs");
 const { Discord, persona } = await import("../../bots/lib/discord.mjs");
 const { startHost, runHost } = await import("../../bots/lib/host.mjs");
-const { machine } = await import("../../bots/lib/core.mjs");
+const { inbox, machine } = await import("../../bots/lib/core.mjs");
+const { openWindow } = await import("../../bots/lib/setup.mjs");
+const { named, near, shown, sorted } = await import("../../bots/lib/channels.mjs");
 
 const T0 = "2026-12-29T10:00:00.000Z";
 const msg = (o) => ({ n: 12, kind: "ask", from: "ann", to: ["bob"], thread: 12, hop: 1, at: T0, subject: "Tests", body: "Write tests.", ...o });
@@ -75,6 +77,58 @@ describe("rules: texts", () => {
     assert.equal(mrkdwn("# Title **x**\n**bold** ~~no~~ *it*"), "*Title x*\n*bold* ~no~ *it*");
     assert.equal(mrkdwn("```js\nif (a < b && c) { **x** }\n```"), "```\nif (a &lt; b &amp;&amp; c) { **x** }\n```");
     assert.equal(mrkdwn("<!channel> <@U1> `**k**`"), "&lt;!channel&gt; &lt;@U1&gt; `**k**`");
+  });
+
+  test("@Name addresses a person: whole names, first names that only one has, never in code or an address", () => {
+    const people = [{ id: "1", name: "Zoe Miller" }, { id: "2", name: "John Baker" }, { id: "3", name: "John Smith" }, { id: "4", name: "kim" }, { id: "5", name: "Zoë (PO)" }, { id: "6", name: "Kim" }];
+    const say = (t) => rules.tag(t, people, (u) => `<${u.id}>`);
+    assert.equal(say("Hello @John Baker, @zoe and @KIM."), "Hello <2>, <1> and <4>.");
+    assert.equal(say("@John, or @Zoë (PO)?"), "@John, or <5>?");
+    assert.equal(say("kim@kim.de @kimberly @kim-lee npm/@kim `@kim` @channel"), "kim@kim.de @kimberly @kim-lee npm/@kim `@kim` @channel");
+    assert.equal(say("```\n@kim\n```\n@kim"), "```\n@kim\n```\n<4>");
+    assert.deepEqual([...rules.addressees("@kim, @zoe, @kim", people)], ["4", "1"]);
+    assert.equal(rules.strangeName("@kim, ask @codex-birch", [...people, { name: "codex-birch", agent: true }]), false);
+    assert.equal(rules.strangeName("@pat, `@decorator`", people), true);
+    assert.equal(rules.strangeName("Just `@decorator`", people), false);
+    assert.equal(say("(@[x] @$& @\\d"), "(@[x] @$& @\\d");
+  });
+
+  test("@Name rather addresses nobody than the wrong person", () => {
+    const say = (t, people) => rules.tag(t, people, (u) => `<${u.id}>`);
+    const jones = { id: "J", name: "Pat Jones", may: true };
+    const zoe = { id: "Z", name: "Zoe Miller", may: true };
+    assert.equal(say("@Pat Smith, @pat.smith, @Pat, can you?", [jones]), "@Pat Smith, @pat.smith, <J>, can you?");
+    assert.equal(rules.strangeName("@Pat Smith, can you?", [jones]), true, "somebody to look up");
+    assert.equal(say("@Pat Smith and @Pat", [jones, { id: "S", name: "Pat Smith" }]), "<S> and <J>");
+    assert.equal(say("@Zoe, look", [{ id: "X", name: "Zoe" }, zoe]), "<Z>, look", "a stranger can't take the name");
+    assert.equal(say("@John?", [{ id: "1", name: "John A", may: true }, { id: "2", name: "John B", may: true }, { id: "3", name: "John" }]), "@John?");
+    // One word, and a surname after it that isn't known: the capital gives it away, else it is looked up.
+    const max = { id: "M", name: "Max" };
+    const lee = { id: "K", name: "kim lee" };
+    const [zed, kim] = [{ id: "Q", name: "Zed" }, { id: "Q", name: "김민수" }];
+    for (const more of [{ may: true }, { sure: true }]) {
+      assert.equal(say("@Zed The build is green", [{ ...zed, ...more }]), "<Q> The build is green", "it is all they are called");
+      assert.equal(say("@김민수 확인 부탁드립니다", [{ ...kim, ...more }]), "<Q> 확인 부탁드립니다");
+      assert.equal(say("@Zed Park", [{ ...zed, ...more }, { id: "P", name: "Zed Park" }]), "<P>");
+      assert.equal(say("@Pat Smith", [{ ...jones, ...more }]), "@Pat Smith", "a first name alone isn't");
+    }
+    for (const [t, who] of [["@Max Smith?", max], ["@山田 太郎", { id: "Y", name: "山田 花子" }], ["@محمد علي", { id: "A", name: "محمد حسن" }]]) assert.equal(say(t, [who]), t);
+    assert.equal(say("@Pat de Vries", [jones]), "<J> de Vries");
+    for (const [t, who] of [["@Pat de Vries", jones], ["@kim park", lee], ["@Max can you?", max]]) assert.equal(rules.strangeName(t, [who]), true, t);
+    assert.equal(rules.strangeName("@kim lee can you?", [lee]), false);
+    assert.equal(say("@kim park", [lee, { id: "P", name: "kim park" }]), "<P>");
+    assert.equal(say("@Zoe PR 12, @Zoe I need, @Zoe CI", [zoe]), "<Z> PR 12, <Z> I need, <Z> CI");
+    // Somebody who takes an agent's name.
+    const agent = { name: "claude-otter", agent: true };
+    assert.equal(say("@claude-otter does that, @claude-otter x too", [{ id: "1", name: "claude-otter" }, { id: "2", name: "claude-otter x" }, agent]), "@claude-otter does that, <2> too");
+    // Letters that fold into others.
+    assert.equal(say("We use @slack/bolt and @slack", [{ id: "1", name: "\u017flack" }]), "We use @slack/bolt and @slack");
+    assert.equal(say("@\u03bcTorrent @\u00b5Torrent", [{ id: "1", name: "\u00b5Torrent" }]), "@\u03bcTorrent <1>");
+    assert.equal(say("@\u0130lker and @ilker", [{ id: "1", name: "\u0130lker" }]), "<1> and <1>");
+    const many = Array.from({ length: 260 }, (_, i) => ({ id: String(i), name: `zz ${"z".repeat(70)}${i}` }));
+    const t0 = Date.now();
+    say("@zz ".repeat(16_000), many);
+    assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
   });
 
   test("Teams: line breaks stay, tags are text", () => {
@@ -163,6 +217,62 @@ describe("files: tokens and who may write", () => {
     assert.equal(files.creds("discord", {}), null);
   });
 
+  test("the channels that are set for a repo: what isn't one is skipped, and the rest of the file stays", () => {
+    const place = { server: "T1", bots: { id: "C1", name: "app-bots" }, po: { id: "19:x@thread.tacv2", name: "app-po", picked: true } };
+    const chats = (chat) => inbox.state(new Map([["settings.json", JSON.stringify({ chat })]])).chats;
+    assert.deepEqual(chats({ slack: place, irc: place }), { slack: place });
+    for (const bad of [null, [], "x", { ...place, server: "../x" }, { ...place, server: 1 }, { ...place, po: { id: "a/../b", name: "x" } }, { ...place, po: { id: "C2" } }, { ...place, po: place.bots }]) assert.deepEqual(chats({ slack: bad }), {}, JSON.stringify(bad));
+    assert.deepEqual(chats({ slack: { ...place, bots: { id: "C1", name: "a\u001b[31m\nb", token: "x" } } }).slack.bots.name.includes("\u001b"), false);
+    assert.deepEqual(inbox.state(new Map([["settings.json", "{"]])).chats, {});
+    const before = new Map([["settings.json", JSON.stringify({ tasks: { quietHours: 3 }, later: 1, chat: { discord: { newer: true } } })]]);
+    const change = inbox.placeChat(before, { changes: new Map() }, "slack", place);
+    assert.deepEqual(JSON.parse(change.changes.get("settings.json")), { tasks: { quietHours: 3 }, later: 1, chat: { discord: { newer: true }, slack: place } });
+    assert.equal(inbox.placeChat(change.changes, { changes: new Map() }, "slack", place).changes.size, 0, "the same again is no change");
+  });
+
+  test("channels are found by name, id or a part of the name, and the repo's come first", () => {
+    const all = [{ id: "1", name: "general" }, { id: "2", name: "app-talk", people: 3 }, { id: "3", name: "talk", hidden: true }, { id: "4", name: "Talk" }];
+    assert.deepEqual(named(all, "#Talk").map((c) => c.id), ["3", "4"]);
+    assert.deepEqual(named(all, "3").map((c) => c.id), ["3"]);
+    assert.deepEqual(near(all, "the talk").map((c) => c.id), ["2", "3", "4"]);
+    assert.deepEqual(near(all, "nope"), []);
+    assert.equal(sorted(all, "app")[0].id, "2");
+    assert.deepEqual(shown(all).lines, ["#general", "#app-talk (3 in it)", "#talk (id 3, private)", "#Talk (id 4)"]);
+    assert.equal(shown(Array.from({ length: 40 }, (_, i) => ({ id: String(i), name: `c${i}` }))).more, 15);
+  });
+
+  test("the setup's window: how each system opens it, without an agent's marks, and when it doesn't", () => {
+    const env = { PATH: path.join(HOME, "bin"), CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "x", HOME };
+    const ran = [];
+    const run = (...a) => { ran.push(a); return { status: 0 }; };
+    assert.equal(openWindow("slack", { key: "abcdef0123456789", env, os: "win32", run }), true);
+    const [cmd, args, opts] = ran.pop();
+    assert.equal(cmd, "powershell.exe");
+    assert.equal(opts.windowsHide, true, "only the setup's own window shows");
+    assert.match(args.at(-1), /Start-Process/);
+    assert.equal(opts.env.COLLAB_ARGS, "bot setup slack --window --for abcdef0123456789");
+    assert.ok(!machine.isAgentEnv(opts.env));
+    for (const mark of ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "GEMINI_CLI", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "OPENCODE", "COLLAB_OPENCODE_SESSION", "AI_AGENT"]) {
+      assert.ok(machine.isAgentEnv({ [mark]: "x" }), mark);
+      assert.ok(!machine.isAgentEnv(machine.personEnv({ [mark]: "x" })), mark);
+    }
+    assert.equal(openWindow("slack", { env, os: "darwin", run }), true);
+    const script = readFileSync(ran.pop()[1][0], "utf8");
+    assert.match(script, /^#!\/bin\/sh\n[\s\S]*exec '.*' '.*collab\.mjs' 'bot' 'setup' 'slack' '--window'\n$/);
+    // Linux: with a screen and a terminal on the path.
+    const started = [];
+    const start = (...a) => { started.push(a); return { on() { return this; }, unref() {} }; };
+    assert.equal(openWindow("slack", { env, os: "linux", start }), false, "no screen");
+    assert.equal(openWindow("slack", { env: { ...env, DISPLAY: ":0" }, os: "linux", start }), false, "no terminal");
+    mkdirSync(env.PATH, { recursive: true });
+    writeFileSync(path.join(env.PATH, "xterm"), "");
+    assert.equal(openWindow("slack", { env: { ...env, DISPLAY: ":0" }, os: "linux", start }), true);
+    assert.deepEqual([started[0][0], started[0][1][0], started[0][1].slice(-4)], ["xterm", "-e", ["bot", "setup", "slack", "--window"]]);
+    for (const no of ["COLLAB_NO_WINDOW", "CI", "SSH_CONNECTION"]) assert.equal(openWindow("slack", { env: { ...env, [no]: "1" }, os: "win32", run }), false, no);
+    assert.equal(ran.length, 0);
+    rmSync(files.dir("slack"), { recursive: true, force: true });
+  });
+
   test("one bot process per platform: a second one is turned away, a dead one is replaced", () => {
     const a = files.takeHost("slack", { version: "1" });
     assert.ok(a.held());
@@ -239,6 +349,16 @@ describe("net", () => {
     await new Promise((d) => s.close(d));
   });
 
+  test("requests under one limit end together, however many tries are left", async () => {
+    const server = createServer(() => {}); // takes the request, and never answers
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const t0 = Date.now();
+    await assert.rejects(net.within(400, () => net.request("Test", `http://127.0.0.1:${server.address().port}/`)), (e) => /Test: took too long/.test(e.message) && e.network);
+    assert.ok(Date.now() - t0 < 3000);
+    server.closeAllConnections();
+    server.close();
+  });
+
   test("a post is never sent twice blindly: a lost answer is an error that says so", async () => {
     let n = 0;
     const s = createServer((q, r) => { n += 1; if (n === 1) q.socket.destroy(); else { r.writeHead(502); r.end(); } });
@@ -278,6 +398,25 @@ describe("the platforms when something goes wrong", () => {
     env = { COLLAB_BOT_API: fake.url };
   });
   after(() => fake.close());
+
+  test("each platform makes its own kind of mention of a person's name, and nothing else rings", async () => {
+    const people = [{ id: "42", name: "Zoe" }, { id: "77", name: "Kim Lee" }];
+    const text = "@Zoe, ask @Kim about `@Zoe` <@99> <!channel> @everyone";
+    const f = fake.discord;
+    await new Discord({ token: f.token }, { env }).post(f.channel("general").id, { text, as: "ann", ping: people[0], people });
+    const d = f.posts("general").at(-1);
+    assert.equal(d.text, "<@42>, ask <@77> about `@Zoe` <@99> <!channel> @everyone", "Zoe is named already, so no mention goes before it");
+    assert.deepEqual([d.parse, d.users], [[], ["42", "77"]]);
+    await new Slack({ bot: fake.slack.bot, app: fake.slack.app }, { env }).post("C1", { text, ping: { id: "U1", name: "Pat" }, people });
+    assert.equal(fake.slack.posts("general").at(-1).text, "<@U1> <@42>, ask <@77> about `@Zoe` &lt;@99&gt; &lt;!channel&gt; @everyone");
+    files.savePlace("teams", { id: "19:team@thread.tacv2", group: "g-1", name: "Test team", serviceUrl: "https://smba.trafficmanager.net/emea/", channels: ["19:general@thread.tacv2"] });
+    await new Teams({ id: fake.teams.appId, secret: fake.teams.secret, tenant: fake.teams.tenant }, { env }).post("19:general@thread.tacv2", { text: "@Zoe and @Kim, <at>Pat</at>: @Zoe?", people });
+    const t = fake.teams.posts("General").at(-1);
+    assert.equal(t.text, "<at>Zoe</at> and <at>Kim Lee</at>, &lt;at>Pat&lt;/at>: <at>Zoe</at>?");
+    assert.deepEqual(t.entities.map((e) => [e.text, e.mentioned.id]), [["<at>Zoe</at>", "42"], ["<at>Kim Lee</at>", "77"]]);
+    rmSync(files.dir("teams"), { recursive: true, force: true });
+    for (const x of [f, fake.slack, fake.teams]) x.messages.length = 0;
+  });
 
   test("Discord: a post whose answer got lost is found, not repeated; an old post isn't edited", async () => {
     const d = new Discord({ token: fake.discord.token }, { env });
@@ -330,9 +469,10 @@ describe("the platforms when something goes wrong", () => {
     const stop = new AbortController();
     const going = teams.start({ signal: stop.signal, onMessage: (m) => got.push(m) });
     await until("the sockets", () => t.sockets.size === 3);
-    t.say("General", "<at>collab</at> ask <at>Max</at> about List<T>", { entities: [{ type: "mention", mentioned: { id: `28:${t.appId}`, name: "collab" }, text: "<at>collab</at>" }, { type: "mention", mentioned: { id: "29:max", name: "Max" }, text: "<at>Max</at>" }] });
+    t.say("General", "<at>collab</at> ask <at>Max</at> about List<T>", { entities: [{ type: "mention", mentioned: { id: `28:${t.appId}`, name: "collab" }, text: "<at>collab</at>" }, { type: "mention", mentioned: { id: "29:max", aadObjectId: "max-entra", name: "Max" }, text: "<at>Max</at>" }, { type: "mention", mentioned: { id: "19:general@thread.tacv2", name: "General" }, text: "<at>General</at>" }] });
     await until("it", () => got.length);
     assert.deepEqual([got[0].text, got[0].user.id], ["ask @Max about List<T>", "zoe-entra"]);
+    assert.deepEqual(got[0].mentions, [{ id: "max-entra", name: "Max" }], "people alone: not the bot, and no channel");
     assert.equal((await teams.history("19:general@thread.tacv2", "0")).filter((m) => !m.bot).at(-1).user.id, "zoe-entra");
     stop.abort();
     await going;

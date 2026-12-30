@@ -4,10 +4,14 @@
 //   creds.json               the tokens a person gave with collab bot login (readable by them only)
 //   access.json              { allow: { <user id>: name }, dropped: [<user id>], pair: { code, until, tries } }
 //   places.json              Teams: the teams the app was added to
+//   setup.json               the guided setup that runs in a person's terminal, or the last one that did:
+//                            { token, pid, stage, at, ready, over, told }. ready: the tokens work.
+//                            told: an agent has heard that it was closed before that
 //   bot.json                 the one bot process of this platform: { token, pid, version, at }
 //   log                      what the bot process did
 //   rooms/<repo key>.json        one repo's connection, written by the command line: { rev, key, name,
-//                                epoch, clone, repo, public, server, channels }
+//                                epoch, clone, repo, public, server, channels, shared }. shared: the
+//                                channels are set for the repo's collab too
 //   rooms/<repo key>.state.json  how far the bot is with it, written by the bot process
 //
 // None of it is ever put in git.
@@ -166,6 +170,36 @@ export const dropPlace = (p, id) => withLock(file(p, "places.lock"), () => {
   delete all[id];
   writePrivate(file(p, "places.json"), all);
 }, { waitMs: 3000, staleMs: 10_000 });
+
+// ---------------------------------------------------------------------------
+// The guided setup (setup.mjs): one at a time, and an agent sees how far its user is
+
+const GUIDE_MS = 3 * 3_600_000; // longer than it ever waits: that number is another program's by now
+const loadGuide = (p) => readJson(file(p, "setup.json"));
+export const guide = (p) => {
+  const g = loadGuide(p);
+  return g && !g.over && alive(g.pid) && Date.now() - g.at < GUIDE_MS ? g : null;
+};
+// The one that runs, or the last one that did, however short.
+export const lastGuide = loadGuide;
+// Was it closed before the tokens worked? Says so once: then the agent asks its user first.
+export function closedGuide(p) {
+  const g = loadGuide(p);
+  if (!g || g.ready || g.told || guide(p) || Date.now() - g.at > GUIDE_MS) return false;
+  writePrivate(file(p, "setup.json"), { ...g, told: true });
+  return true;
+}
+export const takeGuide = (p) => withLock(file(p, "setup.lock"), () => {
+  if (guide(p)) return null;
+  const token = randomBytes(8).toString("hex");
+  let ready = false;
+  const stage = (name, more = {}) => {
+    ready ||= name === "repo";
+    writePrivate(file(p, "setup.json"), { token, pid: process.pid, stage: name, at: Date.now(), ready, ...more });
+  };
+  stage("start");
+  return { stage, free: () => { if (loadGuide(p)?.token === token) stage("over", { over: true }); } };
+}, { waitMs: 3000, staleMs: 10_000 }) ?? null;
 
 // ---------------------------------------------------------------------------
 // Rooms: one repo on one platform

@@ -354,6 +354,10 @@ export function envTools(env = process.env) {
 }
 export const isAgentEnv = (env = process.env) => envTools(env).length > 0;
 
+// The environment without those marks, for a window that an agent opens for its user.
+const MARKS = [...SESSION_VARS.map(([, v]) => v), "CLAUDECODE", "CODEX_SESSION_ID", "CODEX_SANDBOX", "GEMINI_CLI", "ANTIGRAVITY_AGENT", "OPENCODE", "AI_AGENT"];
+export const personEnv = (env = process.env) => Object.fromEntries(Object.entries(env).filter(([k]) => !MARKS.includes(k)));
+
 const sessionFile = (id) => path.join(home(), "sessions", `${id}.json`);
 const sessionLock = (id) => path.join(locksDir(), `session-${id}.lock`);
 export const loadSession = (id) => (id ? readJson(sessionFile(id)) : null);

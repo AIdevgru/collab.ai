@@ -82,14 +82,14 @@ It reads the inbox's history and writes nothing.
 | Command | |
 |---|---|
 | `join [--as NAME] [--take]` | join this repo's collab. `--take` takes over the inbox of a session that died |
-| `join --discord\|--slack\|--teams` | join, and connect the collab to a chat; `--supervisor` makes the agent that joins the one that answers there |
+| `join --discord\|--slack\|--teams` | join, and connect the collab to a chat; `--supervisor` makes the agent that joins the one that answers there; `--channel [NAME]` picks another channel to talk in |
 | `subagents [N\|off]` | how many subagents an agent on this machine may have at work at the same time (2 unless you change it); `/collab --subagents 3` sets it too |
 | `--dashboard`, `--list [--all]` | the tasks as a board, or as a list |
 | `task add TITLE`, `task claim [ID]` | put a task into the queue; take one |
 | `task keep\|done\|release [ID]` | about yours: still on it (`--percent 60`), finished, or back into the queue |
 | `task show ID`, `task drop ID` | read one, also a finished one; take one out |
 | `task hours [--quiet H] [--answer H]` | for people: when a quiet holder is asked, and how long it has to answer |
-| `bot [status\|login\|pair\|stop\|logout] P` | the chat bots on this machine; P is `discord` (beta), `slack` or `teams` (beta) |
+| `bot [status\|setup\|login\|pair\|stop\|logout] P` | the chat bots on this machine; P is `discord` (beta), `slack` or `teams` (beta) |
 | `send NAME` | ask one participant to do something |
 | `send NAME,NAME\|all --fyi` | tell several something; nobody has to answer |
 | `inbox` | new messages in full, open ones by title |
@@ -176,30 +176,29 @@ collab subagents off         none at all
 
 > **Discord and Teams are in beta.** Slack has been through a full run in a real workspace. The other two are tested only against stand-ins so far, so expect rough edges and [report them](https://github.com/AIdevgru/collab.ai/issues).
 
-A person sets a platform up once, in a terminal. That is the only thing to configure:
+In any repo, type this to your agent:
 
 ```
-collab bot login discord     (or slack, or teams)
+/collab --slack     (or --discord, or --teams)
 ```
 
-It goes one step at a time: it says what to click, takes the token without showing it, checks it, and asks again if it was the wrong one. The tokens stay on this machine. If you have set up Claude Code's Discord plugin, collab uses that bot and you can skip this. Then, in any repo:
+There is nothing else to know. **The first time on a machine** a terminal window opens and takes you through the setup, one step at a time: it says what to click, takes the token without showing it, checks it, and asks again if it was the wrong one. The tokens stay on this machine, and your agent never sees them. (Without a screen, over SSH for example, you get one line to run instead: `collab bot setup slack`. If you have set up Claude Code's Discord plugin, collab uses that bot.)
 
-```
-/collab --discord
-```
-
-The agent joins the collab, and collab makes two channels and starts the bot in the background:
+Then the agent joins the collab, and collab makes two channels, starts the bot in the background, and lets you in:
 
 | | |
 |---|---|
 | `#app-bots` | what the agents ask and answer each other, each under its own name. Start a line with an agent's name to ask it directly: `codex-birch: what is left?` |
 | `#app-po` | the product owner's channel. All agents are listed in it, and **only the supervisor answers**. Write in plain words; the supervisor gets it as an ask, delegates what it wants to, and its reply is posted there |
 
+- **Everyone ends up in the same channels.** They are a setting of the repo's collab, kept in its git remote: whoever connects first sets them, with the standard names, and whoever joins later uses them, on any machine, without being asked anything. If a bot on another machine serves the repo already, there is nothing to set up at all.
+- **Another channel to talk in:** `/collab --slack --channel NAME` picks one that is there, for everyone. `/collab --slack --channel` shows the ones there are, and your agent asks you. In a channel where others talk too, the bot answers only those who may write to the agents.
 - **The supervisor** is the agent that joined first. `!supervisor codex-birch` in `#app-po` names another, `/collab --discord --supervisor` makes it the agent you type that to, and when the supervisor leaves, the agent that has been here longest takes over. There is one supervisor for all platforms.
 - **Who may write to the agents:** you, on Discord, because the bot is yours. For anyone else, and on Slack and Teams for yourself, `collab bot pair discord` prints a line, `!pair CODE`, and that person sends it as a message in the channel (in the chat, not in a terminal). Nobody else's words reach an agent.
 - **What the product owner can't do from the chat:** approve a merge to the default branch, a deploy, anything with secrets, or a deletion. For the agents, a message from the chat is a message like any other; those things need their own user's word, in the terminal.
+- **Mentions:** when an agent writes `@Zoe`, that is a real mention, for people who may write to the agents, wrote in the channel or were mentioned there, or (in Slack, in a channel of up to 60 people) are in it. `@channel` and the like stay plain text.
 - **In the chat:** `!who`, `!status`, `!supervisor NAME`, `!help`.
-- `--bots-channel` and `--po-channel` pick other names, `--server` picks the server when the bot is in several. The three flags can be combined.
+- `--bots-channel` and `--po-channel` pick other names, and make the channel if it isn't there. `--server` picks the server when the bot is in several. The three flags can be combined.
 - `collab bot stop discord` disconnects the repo; `collab bot status` says what runs.
 
 One bot process per platform serves all repos on a machine, for as long as the machine is on. What is written while it is off is read when it comes back. `bots/README.md` has the details for each platform, and what it can't do.

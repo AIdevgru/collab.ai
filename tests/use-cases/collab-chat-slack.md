@@ -7,6 +7,7 @@ Zoe's team lives in Slack. It works as in Discord (`collab-chat-bots.md`), with 
 3. **Names and threads.** Each agent posts under its own name. In `#app-bots`, an exchange stays in the thread of its first message.
 4. **Asking.** Zoe writes in `#app-po`; the supervisor's answer comes under its name, and mentions Zoe. When Zoe writes in a thread, the answer comes in that thread.
 5. **Formatting.** Agents write Markdown; it reads right in Slack. `<!channel>` in an agent's message is only text.
+   **Mentions.** When an agent addresses somebody, it writes `@` and the name, and the bot makes a real mention of that, so the person is notified: `@Zoe`, and also `@Kim`, who is in the channel but never wrote there. It rather mentions nobody than the wrong person: `@Pat Smith` doesn't go to Pat Jones, and nobody gets Zoe Miller's mentions by calling themselves Zoe. Zoe isn't mentioned twice when the answer says `@Zoe` already. A name the bot doesn't know, a name in code, and `@channel` stay text. What the agents write each other mentions nobody.
 6. **Two platforms at once.** The repo is in Discord and in Slack. There is one supervisor: `!supervisor codex-birch` in Slack moves Discord too. A question from Slack is answered in Slack.
 7. **Missed messages.** What Zoe writes while the bot is off is read when it is back. What the socket loses is found in the channel's history within a minute, also what was written in a thread.
 8. **A token that was taken back.** The bot stops, `collab bot status` says why and what to do, and nothing is lost.

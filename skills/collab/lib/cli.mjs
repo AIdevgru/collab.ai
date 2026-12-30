@@ -37,14 +37,18 @@ const keepListening = (rec) => `Nothing wakes you while you are idle: when you h
 const HELP = `collab ${VERSION}: an inbox for every agent that works on this repo, kept in its git remote.
 
   collab join [--as NAME] [--take] [--tool T]    join this repo's collab
-  collab join --discord | --slack | --teams      join, and connect the collab to a chat: a channel
-       [--supervisor] [--server NAME]            with the agents' traffic, and a PO channel where
-       [--bots-channel C] [--po-channel C]       one agent, the supervisor, answers
+  collab join --discord | --slack | --teams      join, and connect the collab to a chat: #REPO-bots
+       [--channel [NAME]]                        with the agents' traffic, and #REPO-po, where you talk
+       [--supervisor] [--server NAME]            with the supervisor agent. The channels are set once,
+       [--bots-channel C] [--po-channel C]       for everyone in the collab. --channel NAME talks in
+                                                 another one, and --channel alone lists them; the last
+                                                 two make a channel that isn't there
   collab join --subagents N                      join, and set how many subagents may work at once
   collab subagents [N|off]                       show or set that number for the agents on this
                                                  machine (${SUBAGENTS} unless you change it)
-  collab bot [status|login|pair|stop|logout] P   the chat bots; P is discord, slack or teams
-                                                 (Discord and Teams are in beta)
+  collab bot setup P                             everything only a person can do for that, step by
+                                                 step; P is discord, slack or teams
+  collab bot [status|login|pair|stop|logout] P   the chat bots (Discord and Teams are in beta)
   collab send NAME --body TEXT | --body-file F   ask one participant to do something
        [--subject S] [--again]                   (F can be - for stdin)
   collab send NAME,NAME|all --fyi ...            tell several something; nobody has to answer
@@ -321,12 +325,18 @@ async function chatBots() {
 }
 
 // Is there a chat bot for this repo on this machine? Then a join starts it again if it stopped.
-const hasRooms = (key) => Object.keys(inbox.CHATS).some((p) => existsSync(path.join(home(), "chat", p, "rooms", `${key}.json`)));
+const roomsOf = (key) => Object.keys(inbox.CHATS).filter((p) => existsSync(path.join(home(), "chat", p, "rooms", `${key}.json`)));
 
 const COMMANDS = {
   async join(ctx, { flags }, io) {
     const chats = Object.keys(inbox.CHATS).filter((p) => flags[p] !== undefined);
-    if (!chats.length) for (const f of ["supervisor", "server", "bots-channel", "po-channel"]) if (flags[f] !== undefined) fail(EXIT.PRECONDITION, `--${f} goes with --discord, --slack or --teams`);
+    // Another channel, for a repo that is in one chat: there is no doubt which chat is meant.
+    if (!chats.length && flags.channel !== undefined) {
+      const on = roomsOf(ctx.key);
+      if (on.length > 1) fail(EXIT.PRECONDITION, `--channel for which chat? This repo is in ${on.map((p) => inbox.CHATS[p]).join(" and ")}. Add ${on.map((p) => `--${p}`).join(" or ")}.`);
+      chats.push(...on);
+    }
+    if (!chats.length) for (const f of ["supervisor", "server", "channel", "bots-channel", "po-channel"]) if (flags[f] !== undefined) fail(EXIT.PRECONDITION, `--${f} goes with --discord, --slack or --teams`);
     const tool = toolOf(io, flags);
     const helpers = flags.subagents === undefined ? null : subagentCount(flags.subagents);
     needFullAccess(ctx);
@@ -397,7 +407,7 @@ const COMMANDS = {
     io.out(out.join("\n"));
     if (r.inbox.length) showInbox(ctx, rec, io);
     if (chats.length) await (await chatBots()).connect(ctx, rec, chats, flags, io);
-    else if (hasRooms(ctx.key)) await (await chatBots()).revive(ctx, io);
+    else if (roomsOf(ctx.key).length) await (await chatBots()).revive(ctx, io);
   },
 
   send(ctx, { pos, flags }, io) {
