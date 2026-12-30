@@ -1,6 +1,7 @@
 // Talking to a chat platform: requests that wait out rate limits and hiccups, sockets, and a loop
 // that keeps one open. Nothing here ever puts a token into an error: errors name what was tried.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { VERSION } from "./core.mjs";
 
 export const sleep = (ms, signal) => new Promise((resolve) => {
@@ -40,11 +41,17 @@ const MAX_WAIT_MS = 60_000;
 const UNSENT = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 const backoff = (i) => Math.min(15_000, 500 * 2 ** i) * (0.8 + Math.random() * 0.4);
 
+// Runs fn with a limit on all its requests together, for somebody who waits for it.
+const limit = new AsyncLocalStorage();
+export const within = (ms, fn) => limit.run(AbortSignal.timeout(ms), fn);
+
 // One request: { status, headers, data }. A rate limit is waited out and a failed server or network
 // is tried again, `tries` times in all; so are the statuses in `again`. Any other is the caller's.
 // once: doing it twice shows (a post): when it isn't known whether it was done, that is an error
 // with `maybe`, and not tried again here.
-export async function request(what, url, { method = "GET", headers = {}, json, form, tries = 5, timeoutMs = TIMEOUT_MS, signal, once = false, again = [] } = {}) {
+export async function request(what, url, { method = "GET", headers = {}, json, form, tries = 5, timeoutMs = TIMEOUT_MS, signal: caller, once = false, again = [] } = {}) {
+  const end = limit.getStore();
+  const signal = caller && end ? AbortSignal.any([caller, end]) : caller ?? end;
   // Discord wants this form, and may block others.
   const init = { method, headers: { "User-Agent": `DiscordBot (https://github.com/AIdevgru/collab.ai, ${VERSION})`, ...headers }, redirect: "error" };
   if (json !== undefined) {
@@ -58,6 +65,7 @@ export async function request(what, url, { method = "GET", headers = {}, json, f
       r = await fetch(url, { ...init, signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]) });
       text = await r.text();
     } catch (e) {
+      if (end?.aborted) throw new ChatError(`${what}: took too long`, { network: true, maybe: once });
       if (signal?.aborted) throw new ChatError(`${what}: stopped`);
       const maybe = once && !UNSENT.has(e.cause?.code);
       if (maybe || i + 1 >= tries) throw new ChatError(`${what}: no answer (${e.cause?.code ?? e.name})`, { network: true, maybe });

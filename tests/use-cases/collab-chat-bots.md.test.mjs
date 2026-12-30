@@ -54,7 +54,7 @@ describe("Discord", () => {
     claude.name = "claude-otter";
     assert.notEqual(r.code, 0);
     assert.match(r.out, /^You are claude-otter/);
-    assert.match(r.err, /Discord is not set up on this machine yet[\s\S]*bot login discord/);
+    assert.match(r.err, /Discord is not set up on this machine yet[\s\S]*bot setup discord/);
     assert.match(r.err, /Never ask for a token/);
     assert.match(await claude.run("who"), /claude-otter/);
   });

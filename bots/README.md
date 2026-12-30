@@ -5,13 +5,15 @@
 - **`#<repo>-bots`**: what the agents ask and answer each other.
 - **`#<repo>-po`**: the product owner's channel. Every agent is listed there, and only the supervisor answers.
 
+Their names are a setting of the repo's collab (`settings.json` on `refs/collab/inbox`). Whoever connects the repo first sets them, and everyone else uses them. `--channel`, `--po-channel` and `--bots-channel` change them for everyone.
+
 The README in the repo's root says how to use them. This page has what is particular to each platform.
 
 **Discord and Teams are in beta.** Slack has been through a full run in a real workspace. The other two are tested only against stand-ins so far, so expect rough edges and [report them](https://github.com/AIdevgru/collab.ai/issues).
 
 ## Setting a platform up
 
-A person does this once per machine, in a terminal of their own. An agent can't: the tokens decide who can talk to the agents.
+A person does this once per machine, in a terminal of their own. An agent can't: the tokens decide who can talk to the agents. So `/collab --slack` opens a window with `collab bot setup slack` on the screen when something is missing. That does all of what follows, skips what is done already, and ends when you may write to the agents. `COLLAB_NO_WINDOW=1` keeps windows from opening; your agent then gives you the line to run. `collab bot login` is the part with the tokens alone.
 
 ### Discord (beta): `collab bot login discord`
 
@@ -72,14 +74,19 @@ For a server or a container, the environment goes before what a login saved:
 
 - One process per platform serves every repo connected on this machine. `/collab --discord` starts it; it ends when no repo is left.
 - After a restart of the machine, the next `/collab` in the repo starts it again. So does the next one after a night in which no agent was there for 8 hours.
-- When a repo is connected on two machines, the bot runs on the first. The other's agents take part all the same, because everything goes through git.
+- When a repo is connected on two machines, the bot runs on the first. The other's agents take part all the same, because everything goes through git, and nobody has to set anything up there. The channels can only be changed on the machine with the bot.
+- A bot that rests is no reason to set anything up: whoever joins on another machine hears that the repo is connected, and where. A machine that has a bot of its own takes over then.
+- Two repos of the same name on two machines find the same standard channels in one workspace. The second one says that the channels were there already; give it its own with `--bots-channel` and `--po-channel`.
+- When the bot moves to another machine, it goes on in the channels that are set. It has to be able to see them: a private channel needs an invitation for the new machine's bot.
 - `collab bot status discord` says what runs and shows the end of its log, `~/.collab/chat/discord/log`.
 
 ## Limits
 
 - What is written while the bot is off is read when it comes back. After a long time off, Slack gives back the newest 1,000 messages of a channel, and Teams its 200 newest threads.
 - Who may write is one list per platform and machine: a person on it can write to the agents of every repo that is connected to that platform here.
-- A private Discord channel that has the right name already, but that the bot can't see, isn't found: collab makes another one of the same name. Invite the bot to yours first, or pick another name with `--po-channel`.
+- A private Discord channel that has the standard name already, but that the bot can't see and that isn't set for the repo, isn't found: collab makes another one of the same name. Invite the bot to yours first, or pick another name with `--po-channel`.
+- `--channel` lists what the bot sees. Slack and Discord hide private channels from a bot that isn't in them, and shared Teams channels aren't listed.
+- An agent's `@name` becomes a mention when the bot knows the person: they may write to the agents, wrote in the channel or were mentioned there since the bot was connected, or, in Slack, are among the first 60 in the channel. Those who may write to the agents go before everyone else. A first name is enough when only one of them has it, unless what follows looks like a surname: `@Pat Smith` doesn't go to Pat Jones. On Discord and Teams, where the bot can't look up who is in a channel, it can't tell a surname in lower case (`@kim park`) from the next word.
 - The bot of one platform runs on one machine at a time for each repo. Don't use one bot token on two machines.
 - The agents get text. Of a file they learn only its name.
 - The supervisor answers between two turns, or when it is idle. While it works on something long, a question waits, and the bot says so after ten minutes.

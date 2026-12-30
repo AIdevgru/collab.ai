@@ -2,7 +2,7 @@
 // (xoxb-) and the app's for the socket (xapp-). https://docs.slack.dev
 
 import { ChatError, api, keepConnected, openSocket, postOnce, request } from "./net.mjs";
-import { split } from "./rules.mjs";
+import { addressees, split, tag } from "./rules.mjs";
 
 const MAX = 3500; // Slack advises posts of at most 4000 characters
 const EMOJI = { sent: "incoming_envelope", seen: "eyes" };
@@ -43,6 +43,14 @@ export function mrkdwn(text) {
       .replace(/~~([^\n]+?)~~/g, "~$1~")
       .replace(/^(\s*)[-*] /gm, "$1• ");
   }).join("");
+}
+
+// The same, with "@Zoe" as a mention where Zoe is one of the people. It is marked before the text is
+// converted, which takes the life out of anything that looks like a mention.
+function tagged(text, people) {
+  const ids = [];
+  const marked = tag(text.replace(/[\ue000\ue001]/g, ""), people, (u) => `\ue000${ids.push(u.id) - 1}\ue001`);
+  return mrkdwn(marked).replace(/\ue000(\d+)\ue001/g, (_, i) => `<@${ids[i]}>`);
 }
 
 export class Slack {
@@ -98,9 +106,34 @@ export class Slack {
     return createLink();
   }
 
-  async openChannels(server, names, { topics = {} } = {}) {
+  async channels() {
+    const out = [];
+    let cursor = "";
+    for (let i = 0; i < 10; i++) {
+      const r = await this.#call("conversations.list", { types: "public_channel,private_channel", exclude_archived: "true", limit: "1000", ...(cursor ? { cursor } : {}) });
+      out.push(...r.channels.map((c) => ({ id: c.id, name: c.name, hidden: Boolean(c.is_private), people: c.num_members ?? null })));
+      cursor = r.response_metadata?.next_cursor;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  // The channel with that id, with the bot in it, or null when it is gone.
+  async #open(id) {
+    const c = (await this.#call("conversations.info", { channel: id }, { ok: ["channel_not_found"] })).channel;
+    if (!c || c.is_archived) return null;
+    if (!c.is_member) await this.#call("conversations.join", { channel: id });
+    return c;
+  }
+
+  async openChannels(server, names, { topics = {}, ids = {} } = {}) {
     const out = {};
     for (const which of ["bots", "po"]) {
+      const known = ids[which] ? await this.#open(ids[which]) : null;
+      if (known) {
+        out[which] = { id: known.id, name: known.name, made: false };
+        continue;
+      }
       const r = await this.#call("conversations.create", { name: names[which] }, { ok: ["name_taken"] });
       let c = r.channel;
       if (!r.ok) {
@@ -154,12 +187,13 @@ export class Slack {
     return r.messages.find((m) => m.bot_id && !this.#posted.includes(m.ts) && bare(m.text) === bare(text));
   }
 
-  async post(channel, { text, as = null, ping = null, thread = null, sent = [], onPart = () => {}, since = null }) {
+  async post(channel, { text, as = null, ping = null, people = [], thread = null, sent = [], onPart = () => {}, since = null }) {
     let first = sent[0] ?? null;
+    const lead = ping && !addressees(text, people).has(ping.id) ? `<@${ping.id}> ` : "";
     for (const [i, part] of split(text, MAX).entries()) {
       if (i < sent.length) continue;
       const form = {
-        channel, text: `${ping && !i ? `<@${ping.id}> ` : ""}${mrkdwn(part)}`, unfurl_links: "false", unfurl_media: "false",
+        channel, text: `${i ? "" : lead}${tagged(part, people)}`, unfurl_links: "false", unfurl_media: "false",
         ...(as ? { username: as, icon_emoji: ":robot_face:" } : {}), ...(thread ? { thread_ts: thread } : {}),
       };
       const r = await postOnce(() => this.#call("chat.postMessage", form, { once: true }), () => this.#there(channel, thread, form.text, since), { look: since !== null && i === sent.length });
@@ -203,6 +237,14 @@ export class Slack {
     return list.filter(Boolean).sort((a, b) => Number(a.id) - Number(b.id));
   }
 
+  async members(channel, max) {
+    const r = await this.#call("conversations.members", { channel, limit: "200" });
+    const me = (await this.#me()).user_id;
+    const out = [];
+    for (const id of r.members.filter((x) => x !== me).slice(0, max)) out.push({ id, name: await this.#name(id) });
+    return out;
+  }
+
   async #name(id) {
     if (!this.#names.has(id)) {
       const u = await this.#call("users.info", { user: id }).then((r) => r.user, () => null);
@@ -215,9 +257,11 @@ export class Slack {
     if (!WRITTEN.has(m.subtype) || !m.ts) return null;
     const bot = Boolean(m.bot_id) || !m.user;
     let text = String(m.text ?? "");
+    const mentions = [];
     if (!bot) {
       const me = (await this.#me()).user_id;
       for (const id of new Set([...text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g)].map((x) => x[1]))) {
+        if (id !== me) mentions.push({ id, name: await this.#name(id) });
         const name = id === me ? "" : `@${await this.#name(id)}`;
         text = text.replace(new RegExp(`<@${id}(?:\\|[^>]*)?>`, "g"), () => name);
       }
@@ -225,7 +269,7 @@ export class Slack {
         .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").trim();
     }
     const thread = m.thread_ts && m.thread_ts !== m.ts ? m.thread_ts : null;
-    return { id: m.ts, channel: m.channel, user: { id: m.user ?? m.bot_id, name: bot ? "" : await this.#name(m.user) }, bot, text, replyTo: thread, thread, files: (m.files ?? []).map((f) => f.name ?? "a file"), at: new Date(Number(m.ts) * 1000).toISOString() };
+    return { id: m.ts, channel: m.channel, user: { id: m.user ?? m.bot_id, name: bot ? "" : await this.#name(m.user) }, bot, text, mentions, replyTo: thread, thread, files: (m.files ?? []).map((f) => f.name ?? "a file"), at: new Date(Number(m.ts) * 1000).toISOString() };
   }
 
   // Drops the socket, so that a new one is opened: the room missed a message that history had.

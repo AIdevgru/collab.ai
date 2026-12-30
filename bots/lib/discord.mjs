@@ -3,7 +3,7 @@
 // writes under its own name. https://docs.discord.com/developers
 
 import { ChatError, api, keepConnected, openSocket, postOnce, request } from "./net.mjs";
-import { split } from "./rules.mjs";
+import { addressees, split, tag } from "./rules.mjs";
 
 const CONTENT = 1 << 18; // app flags: may read message content, in a verified app ...
 const CONTENT_LIMITED = 1 << 19; // ... and in one that isn't, which the app may set itself
@@ -66,13 +66,29 @@ export class Discord {
     return `https://discord.com/oauth2/authorize?client_id=${(await this.#me()).id}&scope=bot&permissions=${PERMISSIONS}`;
   }
 
-  async openChannels(server, names, { topics = {}, people = [] } = {}) {
+  async #textChannels(server) {
+    return (await this.#call("the server's channels", "GET", `/guilds/${server.id}/channels`)).filter((c) => c.type === 0);
+  }
+
+  async channels(server) {
+    const shut = (c) => (c.permission_overwrites ?? []).some((o) => o.id === server.id && BigInt(o.deny ?? 0) & P.view);
+    return (await this.#textChannels(server)).map((c) => ({ id: c.id, name: c.name, hidden: shut(c), people: null }));
+  }
+
+  async openChannels(server, names, { topics = {}, people = [], ids = {} } = {}) {
     const app = await this.#me();
-    const have = await this.#call("the server's channels", "GET", `/guilds/${server.id}/channels`);
+    const have = await this.#textChannels(server);
     const out = {};
     for (const which of ["bots", "po"]) {
-      const found = have.find((c) => c.type === 0 && c.name === names[which]);
+      const known = ids[which] && !have.some((c) => c.id === ids[which]) ? { id: ids[which], name: names[which] } : null;
+      const found = known && (await this.#isThere(known)) ? known : have.find((c) => c.id === ids[which]) ?? have.find((c) => c.name === names[which]);
       if (found) {
+        try {
+          await this.#call("look into the channel", "GET", `/channels/${found.id}/messages?limit=1`);
+        } catch (e) {
+          if (e.status !== 403) throw e;
+          throw new ChatError(`Discord: the bot may not read #${found.name}. In that channel's settings, under Permissions, add the bot ${app.bot?.username ?? app.name} and allow View Channel, Send Messages and Read Message History. Then run this again.`, { status: 403 });
+        }
         out[which] = { id: found.id, name: found.name, made: false };
         continue;
       }
@@ -91,6 +107,16 @@ export class Discord {
       }
     }
     return out;
+  }
+
+  // A channel that the list leaves out: is it only hidden from this bot, or gone?
+  async #isThere({ id }) {
+    try {
+      return Boolean(await this.#call("look for the channel", "GET", `/channels/${id}`, { ok404: true }));
+    } catch (e) {
+      if (e.status === 403) return true;
+      throw e;
+    }
   }
 
   channelLink(server, id) {
@@ -126,10 +152,13 @@ export class Discord {
     return m;
   }
 
-  async post(channel, { text, as = null, ping = null, sent = [], onPart = () => {}, since: at = null }) {
+  async post(channel, { text: plain, as = null, ping = null, people = [], sent = [], onPart = () => {}, since: at = null }) {
     let hook = as ? await this.#hook(channel) : null;
-    const lead = ping ? `<@${ping.id}> ` : "";
-    const allowed_mentions = { parse: [], ...(ping ? { users: [ping.id] } : {}) };
+    const named = addressees(plain, people);
+    const text = tag(plain, people, (u) => `<@${u.id}>`);
+    const lead = ping && !named.has(ping.id) ? `<@${ping.id}> ` : "";
+    const users = [...new Set([...(ping ? [ping.id] : []), ...named])].slice(0, 100);
+    const allowed_mentions = { parse: [], ...(users.length ? { users } : {}) };
     let first = sent[0] ?? null;
     for (const [i, part] of split(text, MAX - 120).entries()) {
       if (i < sent.length) continue;
@@ -192,7 +221,7 @@ export class Discord {
     const text = String(m.content ?? "").replace(/<@!?(\d+)>/g, (all, id) => (id === me ? "" : names.has(id) ? `@${names.get(id)}` : all)).trim();
     return {
       id: m.id, channel: m.channel_id, user: { id: m.author.id, name: m.author.global_name ?? m.author.username }, bot: Boolean(m.author.bot || m.webhook_id),
-      text, replyTo: m.message_reference?.message_id ?? null, thread: null, files: (m.attachments ?? []).map((a) => a.filename), at: m.timestamp,
+      text, mentions: [...names].filter(([id]) => id !== me).map(([id, name]) => ({ id, name })), replyTo: m.message_reference?.message_id ?? null, thread: null, files: (m.attachments ?? []).map((a) => a.filename), at: m.timestamp,
     };
   }
 

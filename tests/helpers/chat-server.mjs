@@ -67,6 +67,8 @@ class FakeDiscord {
   token = "discordtokendiscordtoken.abcdef.discordtokendiscordtokendiscord";
   guilds = [{ id: "900", name: "Test server" }];
   owner = { id: "42", username: "zoe", global_name: "Zoe" };
+  closed = new Set(); // channels the bot may not look into
+  hidden = new Set(); // the same, and the list of channels leaves them out
   flags = 0;
   channels = [{ id: "1", guild: "900", type: 0, name: "general" }];
   hooks = [];
@@ -131,7 +133,7 @@ class FakeDiscord {
     if (path === "/users/@me/guilds") return [200, this.guilds];
     if (path === "/gateway/bot") return [200, { url: this.origin.replace("http", "ws") + "/discord-ws", session_start_limit: { remaining: 999, reset_after: 0 } }];
     if (seg[0] === "guilds" && seg[2] === "channels") {
-      if (req.method === "GET") return [200, this.channels.filter((c) => c.guild === seg[1])];
+      if (req.method === "GET") return [200, this.channels.filter((c) => c.guild === seg[1] && !this.hidden.has(c.id))];
       const c = { ...body, id: snowflake(), guild: seg[1] };
       this.channels.push(c);
       return [201, c];
@@ -145,9 +147,14 @@ class FakeDiscord {
       this.hooks.push(h);
       return [200, h];
     }
+    if (seg[0] === "channels" && seg.length === 2 && req.method === "GET") {
+      const c = this.channels.find((x) => x.id === seg[1]);
+      return !c ? [404, { message: "Unknown Channel", code: 10003 }] : this.hidden.has(c.id) ? [403, { message: "Missing Access", code: 50001 }] : [200, c];
+    }
     if (seg[0] === "channels" && seg[2] === "messages") {
+      if (this.closed.has(seg[1]) || this.hidden.has(seg[1])) return [403, { message: "Missing Access", code: 50001 }];
       if (seg.length === 3 && req.method === "POST") return post(seg[1], me);
-      if (seg.length === 3) return [200, this.messages.filter((m) => m.channel_id === seg[1] && BigInt(m.id) > BigInt(q.get("after"))).slice(0, 100).reverse()];
+      if (seg.length === 3) return [200, this.messages.filter((m) => m.channel_id === seg[1] && BigInt(m.id) > BigInt(q.get("after") ?? 0)).slice(0, 100).reverse()];
       const m = this.messages.find((x) => x.id === seg[3]);
       if (!m) return [404, { message: "Unknown Message", code: 10008 }];
       if (seg[4] === "reactions") return m.reactions.push(decodeURIComponent(seg[5])), [204, null];
@@ -244,7 +251,11 @@ class FakeSlack {
     }
     if (method === "conversations.list") return ok({ channels: this.channels });
     if (method === "conversations.join") return (this.channels.find((c) => c.id === body.channel).is_member = true), ok();
-    if (method === "conversations.info") return ok({ channel: { is_private: false, ...this.channels.find((c) => c.id === body.channel) } });
+    if (method === "conversations.info") {
+      const c = this.channels.find((x) => x.id === body.channel);
+      return c ? ok({ channel: { is_private: false, is_archived: false, ...c } }) : no("channel_not_found");
+    }
+    if (method === "conversations.members") return ok({ members: ["UBOT", ...(this.people[body.channel] ?? [])] });
     if (method === "conversations.invite") {
       this.invites++;
       if (typeof this.inviteSays === "number") return [this.inviteSays, {}];
@@ -374,7 +385,7 @@ class FakeTeams {
     if (seg[1] === "teams") return [200, { conversations: this.channels.map((c) => ({ id: c.id, ...(c.displayName === "General" ? {} : { name: c.displayName }) })) }];
     if (seg.length === 2) {
       const id = this.id();
-      this.messages.push({ id, channel: body.channelData.channel.id, thread: id, text: body.activity.text, bot: true });
+      this.messages.push({ id, channel: body.channelData.channel.id, thread: id, text: body.activity.text, bot: true, entities: body.activity.entities });
       return [201, { id: `${body.channelData.channel.id};messageid=${id}`, activityId: id }];
     }
     const [channel, thread] = seg[2].split(";messageid=");

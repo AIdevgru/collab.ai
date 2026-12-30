@@ -18,6 +18,8 @@ import * as rules from "./rules.mjs";
 const SEEN = 1000; // message ids kept to know a message that arrives twice
 const POSTED = 300; // posts remembered, for the replies to them
 const WAITING = 20; // what people wrote in a channel and no agent took yet: more isn't kept
+const PEOPLE = 200; // so many are remembered by name
+const MEMBERS = 60; // and so many of a channel's are looked up
 const PAIRS = 5; // tries at a pairing code that wait at one time
 const AGAIN_MS = [2000, 5000, 15_000, 30_000, 60_000]; // between tries while the git remote is down
 const THREADS = { regular: 3, connect: 10 }; // the latest threads a sweep looks into
@@ -43,7 +45,7 @@ export class Room {
     // the old state, but the room before this one may have saved it once more.
     const places = `${config.channels.po.id} ${config.channels.bots.id}`;
     if (state?.places && state.places !== places) state = null;
-    this.state = { tip: null, seen: [], posted: {}, asks: {}, queue: [], done: [], told: {}, strangers: [], invited: {}, sweep: {}, full: {}, parts: null, touchedAt: null, supervisor: null, names: null, ...state, places, rev: config.rev, ready: false, error: null, ended: null, version: VERSION };
+    this.state = { tip: null, seen: [], posted: {}, asks: {}, queue: [], done: [], told: {}, strangers: [], people: [], invited: {}, sweep: {}, full: {}, parts: null, touchedAt: null, supervisor: null, names: null, ...state, places, rev: config.rev, ready: false, error: null, ended: null, version: VERSION };
     // Whom the platform didn't let in: a new start asks again.
     for (const list of Object.values(this.state.invited)) for (const id of Object.keys(list)) if (list[id]) delete list[id];
     this.view = null; // the inbox at the last look
@@ -60,6 +62,15 @@ export class Room {
 
   where(which) {
     return `#${this.channels[which].name}`;
+  }
+
+  // Is this none of the bot's business? In a channel that is only for the agents, everything is meant
+  // for them. In the bots' channel, and in one of the user's own that was picked for the supervisor,
+  // people who may not write to the agents talk to each other: that gets no answer.
+  idle(which, text) {
+    if (which === "po" && !(this.channels.po.picked && !rules.parseCommand(text))) return false;
+    const to = rules.addressed(text, this.workers.map((c) => c.name))?.to;
+    return !to || to === "all"; // "All, lunch is here" is meant for people
   }
 
   whichOf(channel) {
@@ -112,7 +123,8 @@ export class Room {
     if (!which || m.bot || !m.user?.id || (!m.text && !m.files?.length)) return false;
     if (state.seen.includes(m.id)) return false;
     state.seen = [...state.seen, m.id].slice(-SEEN);
-    const { bot, mine, raw, ...item } = m;
+    this.meet([...(m.mentions ?? []), m.user]);
+    const { bot, mine, raw, mentions, ...item } = m;
     if (this.keep(m, which)) state.queue.push({ ...item, which });
     try {
       this.save();
@@ -122,13 +134,41 @@ export class Room {
     return true;
   }
 
+  // Remembers who wrote here or was mentioned, the latest first: an agent may address them.
+  meet(some) {
+    const fresh = some.filter((u) => u?.id && u.name).map(({ id, name }) => ({ id, name: inbox.line1(name, 80) }));
+    this.state.people = [...fresh.reverse(), ...this.state.people].filter((u, i, all) => all.findIndex((x) => x.id === u.id) === i).slice(0, PEOPLE);
+  }
+
+  // The people whose "@name" in an agent's text mentions them. Who may write comes first, so that
+  // nobody takes their place by taking their name. Whoever is in the channel and never wrote is looked
+  // up when a text addresses somebody unknown.
+  async known(which, text) {
+    const agents = this.workers.map((c) => ({ name: c.name, agent: true }));
+    const allowed = Object.entries(files.allowed(this.platform)).map(([id, name]) => ({ id, name, may: true }));
+    const list = () => {
+      const here = this.members?.[which];
+      const sure = Boolean(here) && here.length < MEMBERS; // that is everybody
+      return [...agents, ...allowed, ...[...this.state.people, ...(here ?? [])].map((u) => ({ ...u, sure }))];
+    };
+    if (this.chat.members && this.now() > (this.lookAt?.[which] ?? 0) && rules.strangeName(text, list())) {
+      this.lookAt = { ...this.lookAt, [which]: this.now() + 60_000 };
+      try {
+        this.members = { ...this.members, [which]: await this.chat.members(this.channels[which].id, MEMBERS) };
+      } catch (e) {
+        this.log(`who is in ${this.where(which)}: ${e.message}`);
+      }
+    }
+    return list();
+  }
+
   // Whether to keep what was written: nobody can fill the queue, least of all a stranger.
   keep(m, which) {
     const { state } = this;
     const cmd = rules.parseCommand(m.text);
     if (cmd?.cmd === "pair") return state.queue.filter((x) => rules.parseCommand(x.text)?.cmd === "pair").length < PAIRS;
     if (!files.mayWrite(this.platform, m.user.id)) {
-      if (which === "bots" && !rules.addressed(m.text, this.workers.map((c) => c.name))) return false;
+      if (this.idle(which, m.text)) return false;
       return !state.strangers.includes(m.user.id) && !state.queue.some((x) => x.user.id === m.user.id) && state.queue.length < 10 * WAITING;
     }
     if (state.queue.filter((x) => x.which === which && !rules.parseCommand(x.text) === !cmd).length < WAITING) return true;
@@ -361,7 +401,8 @@ export class Room {
       }
       // A mention rings the one who asked, or, when the supervisor asks, who wrote here last.
       const ping = m.kind === "note" ? null : ask?.item.user ?? (m.kind === "ask" && which === "po" ? state.lastPo : null);
-      const p = await this.show(`mail ${m.n}`, which, rules.mailText(m), { n: m.n, as: m.from, ping, thread: ask?.item.thread ?? null });
+      const text = rules.mailText(m);
+      const p = await this.show(`mail ${m.n}`, which, text, { n: m.n, as: m.from, ping, people: await this.known(which, text), thread: ask?.item.thread ?? null });
       state.posted[m.n] = { which, id: p.id, thread: p.thread, kind: m.kind, subject: m.subject, from: m.from };
       if (which === "po" && m.kind === "ask") state.lastAsk = m.n;
       if (ask && m.kind === "answer") {
@@ -448,7 +489,7 @@ export class Room {
 
   async stranger(item) {
     const { state } = this;
-    if (item.which === "bots" && !rules.addressed(item.text, this.workers.map((c) => c.name))) return true;
+    if (this.idle(item.which, item.text)) return true;
     if (!state.strangers.includes(item.user.id)) {
       state.strangers = [...state.strangers, item.user.id].slice(-100);
       this.save();

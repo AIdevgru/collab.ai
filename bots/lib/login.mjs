@@ -2,6 +2,7 @@
 // the tokens, checks them, and keeps them on this machine.
 
 import { spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
 import { CHATS, EXIT, betaNote, command, fail } from "./core.mjs";
 import { adapter } from "./adapters.mjs";
 import * as files from "./files.mjs";
@@ -40,6 +41,16 @@ export function askSecret(question, { input = process.stdin, output = process.st
     input.on("end", onEnd);
     input.resume();
   });
+}
+
+// Reads one line, and shows it.
+export function askLine(question, { input = process.stdin, output = process.stdout } = {}) {
+  const rl = createInterface({ input, output });
+  return new Promise((resolve, reject) => {
+    rl.on("SIGINT", () => rl.close());
+    rl.on("close", () => reject(new ChatError("stopped")));
+    rl.question(question, resolve);
+  }).finally(() => rl.close());
 }
 
 const TRIES = 5;
@@ -219,8 +230,9 @@ async function verifyNew(chat, io) {
   }
 }
 
-export async function login(platform, io, { waitMs = 10 * 60_000 } = {}) {
-  if (files.creds(platform, io.env)?.from === "collab bot login") io.out(`${CHATS[platform]} is set up on this machine already. New tokens take the place of the old ones. Only to let somebody write to the agents, you don't need this: ${command()} bot pair ${platform}\n`);
+// guided: a part of collab bot setup, which goes on with what is left by itself.
+export async function login(platform, io, { waitMs = 10 * 60_000, guided = false } = {}) {
+  if (!guided && files.creds(platform, io.env)?.from === "collab bot login") io.out(`${CHATS[platform]} is set up on this machine already. New tokens take the place of the old ones. Only to let somebody write to the agents, you don't need this: ${command()} bot pair ${platform}\n`);
   if (betaNote(platform)) io.out(`${betaNote(platform)}\n`);
   const given = await STEPS[platform](io);
   const chat = adapter(platform, given, { env: io.env, log: () => {} });
@@ -234,9 +246,10 @@ export async function login(platform, io, { waitMs = 10 * 60_000 } = {}) {
     io.out(`Now add it to a team: open ${given.installLink ?? "the app in Teams"} and choose Add to a team. Waiting for that (Ctrl+C stops; you can do it later) ...`);
     const place = await waitForTeam(chat, io, { waitMs });
     io.out(place ? `Added to ${place.name ?? "the team"}.` : "Not added to a team yet. Do that, then run collab bot login teams --wait");
-  } else if (platform === "discord" && !(await chat.servers()).length) {
+  } else if (!guided && platform === "discord" && !(await chat.servers()).length) {
     io.out(`Add the bot to your server: ${await chat.addLink()}`);
   }
+  if (guided) return;
   const people = Object.values(files.allowed(platform));
   const repo = `write /collab --${platform} to your agent, or run this in a clone of the repo: ${command()} join --${platform}`;
   if (people.length) {
@@ -254,10 +267,10 @@ export async function login(platform, io, { waitMs = 10 * 60_000 } = {}) {
 }
 
 // Teams, again: only the wait for a team.
-export async function awaitTeam(io, { waitMs = 10 * 60_000 } = {}) {
+export async function awaitTeam(io, { waitMs = 10 * 60_000, guided = false } = {}) {
   const creds = files.creds("teams", io.env);
   if (!creds) fail(EXIT.PRECONDITION, "Teams has no tokens yet: collab bot login teams");
   io.out(`Open ${creds.installLink ?? "the app in Teams"} and choose Add to a team. If it is in the team already, remove it and add it again. Waiting ...`);
   const place = await waitForTeam(adapter("teams", creds, { env: io.env }), io, { waitMs });
-  io.out(place ? `Added to ${place.name ?? "the team"}. Now connect a repo: /collab --teams` : "Not added to a team yet.");
+  if (!guided) io.out(place ? `Added to ${place.name ?? "the team"}. Now connect a repo: /collab --teams` : "Not added to a team yet.");
 }

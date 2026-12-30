@@ -5,7 +5,7 @@
 
 import { dropPlace, places as savedPlaces, savePlace } from "./files.mjs";
 import { ChatError, api, keepConnected, openSocket, postOnce, request, sleep } from "./net.mjs";
-import { split } from "./rules.mjs";
+import { addressees, split, tag } from "./rules.mjs";
 
 const REGIONS = ["amer", "emea", "apac"];
 const MAX = 12_000; // a post may be about 28 KB
@@ -113,22 +113,25 @@ export class Teams {
     return this.installLink ?? null;
   }
 
-  async openChannels(place, names, { topics = {} } = {}) {
-    const team = `/teams/${encodeURIComponent(place.group ?? "")}/channels`;
-    const out = {};
-    let have;
+  async channels(place) {
     try {
       if (!place.group) throw new ChatError("Teams did not say which group the team is", { status: 403 });
-      have = (await this.#graph("the team's channels", "GET", team)).value.map((c) => ({ id: c.id, name: c.displayName }));
+      return (await this.#graph("the team's channels", "GET", `/teams/${encodeURIComponent(place.group)}/channels`)).value.map((c) => ({ id: c.id, name: c.displayName, hidden: (c.membershipType ?? "standard") !== "standard", people: null }));
     } catch (e) {
       if (e.status !== 403) throw e;
-      have = ((await this.#connector("the team's channels", "GET", `teams/${encodeURIComponent(place.id)}/conversations`, undefined, place)).conversations ?? []).map((c) => ({ id: c.id, name: c.name ?? "General" }));
+      return ((await this.#connector("the team's channels", "GET", `teams/${encodeURIComponent(place.id)}/conversations`, undefined, place)).conversations ?? []).map((c) => ({ id: c.id, name: c.name ?? "General", hidden: false, people: null }));
     }
+  }
+
+  async openChannels(place, names, { topics = {}, ids = {} } = {}) {
+    const team = `/teams/${encodeURIComponent(place.group ?? "")}/channels`;
+    const out = {};
+    const have = await this.channels(place);
     for (const which of ["bots", "po"]) {
       const name = names[which].slice(0, NAME_MAX);
-      const found = have.find((c) => c.name.toLowerCase() === name);
+      const found = have.find((c) => c.id === ids[which]) ?? have.find((c) => c.name.toLowerCase() === name.toLowerCase());
       if (found) {
-        out[which] = { ...found, made: false };
+        out[which] = { id: found.id, name: found.name, made: false };
         continue;
       }
       try {
@@ -155,16 +158,22 @@ export class Teams {
     return all.find((p) => p.channels?.includes(channel)) ?? (all.length === 1 ? all[0] : null);
   }
 
-  async post(channel, { text, as = null, ping = null, thread = null, sent = [], onPart = () => {}, since = null }) {
+  async post(channel, { text, as = null, ping = null, people = [], thread = null, sent = [], onPart = () => {}, since = null }) {
     const place = this.#placeOf(channel);
+    const at = (u) => `<at>${u.name.replace(/[<>&]/g, "")}</at>`;
+    const leads = ping && !addressees(text, people).has(ping.id);
     let first = sent[0] ?? null;
     let root = thread ?? first;
     for (const [i, part] of split(text, MAX).entries()) {
       if (i < sent.length) continue;
-      const at = ping && !i ? `<at>${ping.name.replace(/[<>&]/g, "")}</at> ` : "";
+      // Marked first, because the conversion takes the life out of every tag.
+      const rung = leads && !i ? [ping] : [];
+      const marked = tag(part.replace(/[\ue000\ue001]/g, ""), people, (u) => `\ue000${rung.push(u) - 1}\ue001`);
+      const body = teamsText(marked).replace(/\ue000(\d+)\ue001/g, (_, n) => at(rung[n]));
+      const entities = [...new Map(rung.map((u) => [at(u), { type: "mention", text: at(u), mentioned: { id: u.id, name: u.name } }])).values()];
       const activity = {
-        type: "message", textFormat: formatOf(part, at), text: `${as && !i ? `**${as}**\n\n` : ""}${at}${teamsText(part)}`,
-        ...(at ? { entities: [{ type: "mention", text: at.trim(), mentioned: { id: ping.id, name: ping.name } }] } : {}),
+        type: "message", textFormat: formatOf(part, rung.length), text: `${as && !i ? `**${as}**\n\n` : ""}${leads && !i ? `${at(ping)} ` : ""}${body}`,
+        ...(entities.length ? { entities } : {}),
       };
       const send = async () => {
         if (root) return (await this.#connector("post", "POST", `conversations/${encodeURIComponent(`${channel};messageid=${root}`)}/activities`, activity, place)).id;
@@ -223,7 +232,8 @@ export class Teams {
     return out.filter((m) => m.messageType === "message" && !m.deletedDateTime && m.from).sort((a, b) => Number(a.id) - Number(b.id)).map((m) => {
       const mentioned = new Map((m.mentions ?? []).map((x) => [String(x.id), x.mentioned?.application?.id]));
       return {
-        id: m.id, channel, user: { id: m.from.user?.id ?? "", name: m.from.user?.displayName ?? "" }, bot: !m.from.user, mine: m.from.application?.id === this.id, raw: m.body?.content,
+        id: m.id, channel, user: { id: m.from.user?.id ?? "", name: m.from.user?.displayName ?? "" }, mentions: (m.mentions ?? []).filter((x) => x.mentioned?.user?.id).map((x) => ({ id: x.mentioned.user.id, name: x.mentioned.user.displayName ?? x.mentionText })),
+        bot: !m.from.user, mine: m.from.application?.id === this.id, raw: m.body?.content,
         text: plain(m.body?.content, (name, id) => (mentioned.get(id) === this.id ? "" : `@${name}`)), replyTo: m.replyToId ?? null, thread: m.replyToId ?? m.id,
         files: (m.attachments ?? []).filter((x) => x.contentType === "reference").map((x) => x.name ?? "a file"), at: m.createdDateTime,
       };
@@ -253,6 +263,7 @@ export class Teams {
     const html = (a.attachments ?? []).filter((x) => x.contentType !== "text/html");
     onMessage({
       id: a.id, channel: data.channel?.id ?? channel, user: { id: a.from?.aadObjectId ?? a.from?.id ?? "", name: a.from?.name ?? "" }, // the id that history has too
+      mentions: (a.entities ?? []).filter((e) => e.type === "mention" && e.mentioned?.aadObjectId).map((e) => ({ id: e.mentioned.aadObjectId, name: e.mentioned.name })), // people alone have that id, not channels
       bot: String(a.from?.id ?? "").startsWith("28:") || a.from?.role === "bot" || a.from?.id === this.id,
       text: plain(a.text, (name) => (this.#isMe(a, name) ? "" : `@${name}`)), replyTo: thread !== a.id ? thread : null, thread, files: html.map((x) => x.name ?? "a file"), at: a.timestamp,
     });

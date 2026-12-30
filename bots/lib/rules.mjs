@@ -41,6 +41,80 @@ export function addressed(text, names) {
   return to === "all" || names.includes(to) ? { to, text: m[4].trim() } : null;
 }
 
+// The people an agent addresses: "@Zoe Miller", or "@Zoe" when it is clear who that is. Rather nobody
+// than the wrong one: a first name doesn't count before what looks like a surname ("@Zoe Smith"). When
+// "Zoe" is all that somebody is called, it does if they may write, or if everybody there is known
+// (sure), so that no Zoe Smith is left out.
+// people: [{ id, name, may, sure }]. Those who may write to the agents (may) go before all others, also with
+// their first names, so that nobody gets their mentions by calling themselves "Zoe". Among them stand
+// the agents, { name, agent: true }: "@codex-birch" is nobody else. make(person, doubt) gives what
+// stands there instead; doubt: a single word, and the next one could still be a surname ("@kim park").
+// Code stays as it is.
+const WORD = "\\p{L}\\p{M}\\p{N}_";
+const BEFORE = new RegExp(`[${WORD}@/.]$`, "u");
+const GOES_ON = new RegExp(`^[-.]?[${WORD}]`, "u");
+const NEXT = /^ +\p{L}/u;
+const SURNAME = /^ +(?!I\b|\p{Lu}{2,4}(?!\p{L}))[\p{Lu}\p{Lt}\p{Lo}]/u; // not "I", nor "PR"; and in some scripts no letter is a capital
+const fold = (s) => s.toLowerCase().replaceAll("\u0307", ""); // the dot that İ leaves behind
+export function tag(text, people, make) {
+  const book = new Map(); // what somebody is called -> { size, person }, or null: several are, or an agent
+  for (const u of people) if (u.agent) book.set(fold(u.name), null);
+  for (const may of [true, false]) {
+    const firsts = new Map();
+    for (const u of people) {
+      const name = line1(u.name, 80);
+      if (!name || !u.id || Boolean(u.may) !== may) continue;
+      if (!book.has(fold(name))) book.set(fold(name), { size: name.length, person: u, clear: name.includes(" ") || Boolean(u.may || u.sure) });
+      const [first] = name.split(" ");
+      if (first === name) continue;
+      const other = firsts.get(fold(first));
+      firsts.set(fold(first), other === null || (other && other.person.id !== u.id) ? null : { size: first.length, person: u });
+    }
+    for (const [name, who] of firsts) if (!book.has(name)) book.set(name, who);
+  }
+  const byLetter = new Map();
+  for (const [name, who] of [...book].filter(([, who]) => who).sort((a, b) => b[1].size - a[1].size)) byLetter.set(name[0], [...(byLetter.get(name[0]) ?? []), { name, ...who }]);
+  if (!byLetter.size) return text;
+  return outsideCode(text, (s) => {
+    let out = "";
+    let done = 0;
+    for (let i = s.indexOf("@"); i >= 0; i = s.indexOf("@", i + 1)) {
+      if (i < done || BEFORE.test(s.slice(Math.max(0, i - 2), i))) continue;
+      const after = (size) => s.slice(i + 1 + size, i + 41 + size);
+      const hit = byLetter.get(fold(s.slice(i + 1, i + 2))[0])?.find(({ name, size, clear }) => fold(s.slice(i + 1, i + 1 + size)) === name && !GOES_ON.test(after(size)) && (clear || !SURNAME.test(after(size))));
+      if (!hit) continue;
+      const end = i + 1 + hit.size;
+      out += s.slice(done, i) + (make(hit.person, !hit.name.includes(" ") && NEXT.test(after(hit.size))) ?? s.slice(i, end));
+      done = end;
+    }
+    return out + s.slice(done);
+  });
+}
+const outsideCode = (text, fn) => String(text).split(/(```[\s\S]*?(?:```|$)|`[^`\n]+`)/).map((s, i) => (i % 2 ? s : fn(s))).join("");
+
+// The ids of the people a text addresses.
+export function addressees(text, people) {
+  const ids = new Set();
+  tag(text, people, (u) => { ids.add(u.id); });
+  return ids;
+}
+
+// Does it address, or could it, somebody who isn't among them?
+export function strangeName(text, people) {
+  let found = false;
+  const agents = people.filter((u) => u.agent).map((u) => u.name);
+  const re = new RegExp(`(?<![${WORD}@/.])@([${WORD}][${WORD}-]+)`, "gu");
+  const left = tag(text, people, (_, doubt) => {
+    found ||= doubt;
+    return "";
+  });
+  outsideCode(left, (s) => {
+    for (const m of s.matchAll(re)) if (!agents.includes(m[1].toLowerCase())) found = true;
+    return s;
+  });
+  return found;
+}
+
 export const HELP = (supervisor) => [
   supervisor ? `Write here in plain words: **${supervisor}** gets it and answers. It hands parts to the other agents itself.` : "Write here in plain words: the supervisor agent gets it and answers. None is here now, so what you write waits for the next one.",
   "`!who` who is here · `!status` how the work is going · `!supervisor NAME` another agent answers here from now on · `!help`",
@@ -58,7 +132,7 @@ export function askBody({ text, user, where, files = [], about = null, superviso
   if (about) out.push(`(About your #${about.n}${about.subject ? `: ${line1(about.subject, 80)}` : ""})`);
   out.push(clean(text).trim());
   if (files.length) out.push(`(${files.length === 1 ? "A file was" : `${files.length} files were`} attached, which you can't see from here: ${files.slice(0, 10).map((f) => line1(f, 80)).join(", ")})`);
-  out.push(`--- written by ${line1(user, 40) || "someone"} in ${where} ---${supervisor ? "\nYou are the supervisor there: only you answer the product owner. Your reply is posted as it is, so write it for someone who doesn't read code: what is done, what isn't, and what you need from them. Delegate parts with collab send." : "\nYour reply is posted there."}`);
+  out.push(`--- written by ${line1(user, 40) || "someone"} in ${where} ---${supervisor ? "\nYou are the supervisor there: only you answer the product owner. Your reply is posted as it is, so write it for someone who doesn't read code: what is done, what isn't, and what you need from them. Delegate parts with collab send." : "\nYour reply is posted there."} When you address somebody, write @ and their name (@${line1(user, 40) || "Zoe"}): only that notifies them. Whoever asked is mentioned by itself.`);
   return out.join("\n\n");
 }
 

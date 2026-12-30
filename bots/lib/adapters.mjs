@@ -4,17 +4,23 @@
 //                            known to own the bot, so they may write to the agents at once
 //   servers()                where the bot was added: [{ id, name }]
 //   addLink()                the link a person opens to add it somewhere
-//   openChannels(server, { bots, po }, { topics, people })
-//                            finds or makes the two channels: { bots: { id, name, made }, po: ... }
+//   channels(server)         the channels the bot sees there: [{ id, name, hidden, people }]. hidden:
+//                            a private one; people: how many are in it, or null
+//   openChannels(server, { bots, po }, { topics, people, ids })
+//                            finds or makes the two channels: { bots: { id, name, made }, po: ... }.
+//                            ids: { bots, po }, of the ones that are known; the names count when such
+//                            a channel is gone
 //   channelLink(server, id)  a link to a channel, or null
 //   invite(channel, user)    brings a person into a channel, by their id: null, or why the platform
 //                            won't. Only on a platform that doesn't show people a channel they may
 //                            read until they are in it
 //   start({ onMessage, onUp, signal })
 //                            stays connected until the signal; rejects when it can't be (fatal)
-//   post(channel, { text, as, ping, thread, sent, onPart, since })
+//   members(channel, max)    who is in a channel, so many of them: [{ id, name }]. Only where the platform tells a bot
+//   post(channel, { text, as, ping, people, thread, sent, onPart, since })
 //                            posts Markdown, as an agent (as: its name) or as the bot itself, and
-//                            returns { id, thread }. A long text becomes several posts: onPart(id)
+//                            returns { id, thread }. ping: somebody to mention in front. people:
+//                            [{ id, name }], whose "@name" in the text mentions them. A long text becomes several posts: onPart(id)
 //                            tells each, and sent has the ids of the ones that are there already
 //                            from an earlier try. since: when that was, if nobody knows whether its
 //                            last post is there: the adapter looks first
@@ -28,7 +34,8 @@
 //   cursor(at)               the cursor for a time (now)
 //   threaded                 may messages be grouped in threads?
 //
-// A message is { id, channel, user: { id, name }, bot, text, replyTo, thread, files, at }.
+// A message is { id, channel, user: { id, name }, bot, text, mentions: [{ id, name }], replyTo, thread,
+// files, at }. mentions: the people it mentions, who stand in the text as "@name".
 
 import { Discord } from "./discord.mjs";
 import { Slack } from "./slack.mjs";

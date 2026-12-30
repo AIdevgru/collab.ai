@@ -87,7 +87,7 @@ describe("Slack", () => {
     s.channels.push({ id: "C9", name: "ws-bots", is_member: false });
     await codex.join("--as", "codex-birch");
     const out = await claude.join("--as", "claude-otter", "--slack");
-    assert.match(out, /Slack: connected as collab in Test team, in Test team\./);
+    assert.match(out, /Slack: connected as collab in Test team\.\n/);
     assert.doesNotMatch(out, /beta/);
     // The login's code is still good: nobody is sent for a new one.
     assert.match(out, /Your user got a line that starts with !pair in their terminal, and sends it as a message in #ws-po, in Slack itself\. If they don't have it any more/);
@@ -223,6 +223,27 @@ describe("Slack", () => {
     assert.equal((await until("the answer in the thread", () => said("ws-po", /Tomorrow/, boss))).thread, a.id);
   });
 
+  test("5: @Name in an agent's message is a mention, also of somebody who never wrote there", async () => {
+    const boss = files.loadState("slack", files.rooms("slack")[0].key).supervisor;
+    const who = boss === "claude-otter" ? claude : codex;
+    s.users.U88 = { id: "U88", name: "pat", profile: { display_name: "Pat Doe" } };
+    s.people[s.channel("ws-po").id].push("U88");
+    s.say("ws-po", "Who decides on the colours?");
+    const inbox = await got(who, /Who decides on the colours\?/);
+    assert.match(inbox, /When you address somebody, write @ and their name \(@Zoe\): only that notifies them/);
+    await who.run("reply", /#(\d+) po-slack asks you: Who decides/.exec(inbox)[1], "--body", "@Zoe: you and @Pat Doe. @channel @nobody");
+    assert.match((await until("the answer", () => said("ws-po", /you and/, boss))).text, /^<@U42>: you and <@U88>\. @channel @nobody$/);
+    await who.run("send", "po-slack", "--fyi", "--subject", "Colours", "--body", "@pat, they are in.");
+    await until("a note mentions too", () => said("ws-po", /<@U88>, they are in\./, boss));
+    s.users.U89 = { id: "U89", name: "max", profile: { display_name: "Max" } };
+    s.people[s.channel("ws-po").id].push("U89");
+    await who.run("send", "po-slack", "--fyi", "--subject", "Build", "--body", "@Zoe The build is green. @Pat Jones isn't here.");
+    await until("a one-word name before a capital", () => said("ws-po", /<@U42> The build is green\. @Pat Jones isn't/, boss));
+    // What the agents write each other rings nobody.
+    await claude.run("send", "codex-birch", "--fyi", "--subject", "Colours", "--body", "@Zoe wants them blue.");
+    assert.match((await until("the note between agents", () => said("ws-bots", /wants them blue/))).text, /@Zoe wants/);
+  });
+
   test("6: with Discord beside it there is one supervisor, and each question is answered where it was asked", async () => {
     const out = await claude.run("join", "--tool", "claude", "--discord", "--supervisor");
     assert.match(out, /DISCORD_BOT_TOKEN in the environment/);
@@ -260,7 +281,7 @@ describe("Slack", () => {
     await until("it gave up", () => files.hostAlive("slack") === null);
     assert.match(await zoe.run("bot", "status", "slack"), /last trouble: Slack: apps\.connections\.open: a token isn't valid[^\n]*collab bot login slack/);
     const r = await claude.try("join", "--tool", "claude", "--slack");
-    assert.equal(r.code, 5);
-    assert.match(r.err, /a token isn't valid/);
+    assert.equal(r.code, 2);
+    assert.match(r.err, /a token isn't valid[\s\S]*Your user does that once, in a terminal of their own[\s\S]*bot setup slack/);
   });
 });

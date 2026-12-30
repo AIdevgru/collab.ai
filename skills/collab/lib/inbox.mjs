@@ -8,7 +8,8 @@
 //                                bot?, supervisor? } (the last two: a chat bot's card, see bots/)
 //   inbox/<name>/new/<n>.md    sent, not delivered yet
 //   inbox/<name>/open/<n>.md   delivered, not dealt with yet
-//   tasks/<uuid>.md            the task queue, and settings.json its times (taskfile.mjs, tasks.mjs)
+//   tasks/<uuid>.md            the task queue (taskfile.mjs, tasks.mjs)
+//   settings.json              what holds on every machine (settings.mjs)
 //
 // Moving a message from new to open IS the delivery: a program shows only the messages its own
 // commit moved, so three of them reading one inbox at once show each message once.
@@ -19,6 +20,7 @@
 import { EXIT, fail } from "./errors.mjs";
 import { normText } from "./git.mjs";
 import { NAME_RE } from "./machine.mjs";
+import { SETTINGS, readSettings, withSetting } from "./settings.mjs";
 import { FORMAT } from "./store.mjs";
 import { readTasks } from "./taskfile.mjs";
 import { clean, isDate, line1, pack, unpack } from "./text.mjs";
@@ -73,6 +75,30 @@ export function parse(text) {
 // speaks for people: so no version of collab ever passes it an ask, and the bot field on top.
 export const CHATS = Object.freeze({ discord: "Discord", slack: "Slack", teams: "Teams" });
 
+// The channels this repo has on each platform, the same for everyone in its collab: { slack: { server,
+// bots: { id, name }, po: { id, name, picked } } }. An id ends up in a web address.
+const PLACE_ID = /^[A-Za-z0-9][\w:@.-]{0,199}$/;
+function readChats(files) {
+  const out = {};
+  const channel = (c) => (typeof c?.id === "string" && PLACE_ID.test(c.id) && typeof c.name === "string" && line1(c.name) ? { id: c.id, name: line1(c.name, 80), ...(c.picked === true ? { picked: true } : {}) } : null);
+  const all = readSettings(files).chat;
+  for (const p of Object.keys(CHATS)) {
+    const s = all?.[p];
+    const [bots, po] = [channel(s?.bots), channel(s?.po)];
+    if (typeof s?.server === "string" && PLACE_ID.test(s.server) && bots && po && bots.id !== po.id) out[p] = { server: s.server, bots, po };
+  }
+  return out;
+}
+
+// Adds to a change that a platform's channels are these from now on.
+export function placeChat(files, change, platform, place) {
+  const before = readChats(files)[platform];
+  if (JSON.stringify(before) === JSON.stringify(place)) return change;
+  const chat = readSettings(files).chat;
+  change.changes.set(SETTINGS, withSetting(files, "chat", { ...(chat && typeof chat === "object" && !Array.isArray(chat) ? chat : {}), [platform]: place }));
+  return change;
+}
+
 const agentPath = (name) => `agents/${name}.json`;
 const msgPath = (name, box, n) => `inbox/${name}/${box}/${n}.md`;
 
@@ -114,7 +140,7 @@ export function state(files) {
   }
   while (used.has(next)) next += 1;
   messages.sort((a, b) => a.n - b.n);
-  return { agents, messages, next, used, ...readTasks(files) };
+  return { agents, messages, next, used, chats: readChats(files), ...readTasks(files) };
 }
 
 export const boxOf = (st, name) => st.messages.filter((m) => m.owner === name);

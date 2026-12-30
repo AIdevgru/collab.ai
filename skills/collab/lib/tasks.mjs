@@ -8,6 +8,7 @@
 
 import { EXIT, fail } from "./errors.mjs";
 import { Draft, MAX_BODY, RECENT_MS, ago, mins, workers } from "./inbox.mjs";
+import { SETTINGS, withSetting } from "./settings.mjs";
 import { ID_RE, MAX_HOURS, MAX_NAMES, MIN_HOURS, formatTask, idIn, isHours, taskPath } from "./taskfile.mjs";
 import { clean, line1 } from "./text.mjs";
 
@@ -212,13 +213,7 @@ export function setTimes(files, { by, now, quietHours = null, answerHours = null
     times[k] = v;
   }
   if (Object.keys(times).every((k) => times[k] === d.st.times[k])) return nothing(by, times);
-  let all = {};
-  try {
-    all = JSON.parse(files.get("settings.json") ?? "{}");
-  } catch {
-    // whatever it was, it wasn't settings
-  }
-  d.put("settings.json", `${JSON.stringify({ ...(all && typeof all === "object" && !Array.isArray(all) ? all : {}), tasks: times }, null, 2)}\n`);
+  d.put(SETTINGS, withSetting(files, "tasks", times));
   return d.result(`tasks: ask after ${hours(times.quietHours)}, hand on after ${hours(times.answerHours)} more`, times);
 }
 

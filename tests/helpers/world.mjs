@@ -15,7 +15,7 @@ const AGENT_VARS = /^(CLAUDE|CODEX_|GEMINI_|ANTIGRAVITY_|AGY_|OPENCODE|AI_AGENT|
 
 export const HOME = realpathSync.native(mkdtempSync(path.join(tmpdir(), "collab-home-")));
 for (const k of Object.keys(process.env)) if (AGENT_VARS.test(k)) delete process.env[k];
-Object.assign(process.env, { HOME, USERPROFILE: HOME, COLLAB_HOME: path.join(HOME, ".collab") });
+Object.assign(process.env, { HOME, USERPROFILE: HOME, COLLAB_HOME: path.join(HOME, ".collab"), COLLAB_NO_WINDOW: "1" }); // no test opens a window on somebody's screen
 process.on("exit", () => {
   try {
     rmSync(HOME, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

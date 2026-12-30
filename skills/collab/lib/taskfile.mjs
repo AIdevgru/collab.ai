@@ -1,11 +1,12 @@
 // The files of the task queue on refs/collab/inbox, read and written:
 //
 //   tasks/<uuid>.md   a task that waits or is held; a finished one is only in the history
-//   settings.json     { tasks: { quietHours, answerHours } }, when somebody changed them
+//   settings.json     its times, when somebody changed them (settings.mjs)
 //
 // An older collab doesn't know these files. It leaves them alone.
 
 import { NAME_RE } from "./machine.mjs";
+import { readSettings } from "./settings.mjs";
 import { isDate, line1, pack, unpack } from "./text.mjs";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -61,11 +62,7 @@ export function readTasks(files) {
   }
   tasks.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || (a.id < b.id ? -1 : 1));
   const times = { ...TIMES };
-  try {
-    const s = JSON.parse(files.get("settings.json") ?? "{}")?.tasks;
-    for (const k of Object.keys(TIMES)) if (isHours(s?.[k])) times[k] = s[k];
-  } catch {
-    // not settings
-  }
+  const set = readSettings(files).tasks;
+  for (const k of Object.keys(TIMES)) if (isHours(set?.[k])) times[k] = set[k];
   return { tasks, times };
 }
