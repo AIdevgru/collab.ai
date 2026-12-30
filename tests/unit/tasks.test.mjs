@@ -436,13 +436,18 @@ describe("branches on the remote", () => {
     commit(other, at(0.5));
     sh(["push", "-q", "origin", `HEAD:refs/heads/task/${id}`], other);
     const slow = path.join(HOME, "slow-task.mjs");
-    writeFileSync(slow, 'import { spawn } from "node:child_process";\nsetTimeout(() => spawn("git", process.argv.slice(2), { stdio: "inherit" }).on("exit", (x) => process.exit(x ?? 1)), 5000);\n');
+    writeFileSync(slow, 'import { spawn } from "node:child_process";\nsetTimeout(() => spawn("git", process.argv.slice(3), { stdio: "inherit" }).on("exit", (x) => process.exit(x ?? 1)), Number(process.argv[2]));\n');
     const q = (p) => `"${p.replaceAll("\\", "/")}"`;
     await a.there(async () => {
       const ctx = store.open(a.dir);
       const { files } = store.read(ctx);
       const st = inbox.state(files);
-      for (const k of ["upload-pack", "receive-pack"]) sh(["config", `remote.origin.${k.replace("-", "")}`, `${q(process.execPath)} ${q(slow)} ${k}`], a.dir);
+      const delay = (ms) => { for (const k of ["upload-pack", "receive-pack"]) sh(["config", `remote.origin.${k.replace("-", "")}`, `${q(process.execPath)} ${q(slow)} ${ms} ${k}`], a.dir); };
+      // 5 s in all, with what this machine needs for a connection anyway.
+      delay(0);
+      const since = Date.now();
+      sh(["ls-remote", "origin"], a.dir);
+      delay(Math.max(0, 5000 - (Date.now() - since)));
       const r = await withNow(at(3), () => watch(ctx, { name: "claude-slow", epoch: st.agents.get("claude-slow").epoch }, st));
       assert.equal(r?.asked.length, 1);
     });
