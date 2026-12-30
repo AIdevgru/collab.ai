@@ -56,8 +56,8 @@ export class Slack {
     Object.assign(this, { bot, app, env, log });
   }
 
-  async #call(method, form = {}, { token = this.bot, ok = [], once = false, signal } = {}) {
-    const r = await request(`Slack: ${method}`, `${api("https://slack.com/api", "/slack", this.env)}/${method}`, { method: "POST", form, once, signal, headers: { Authorization: `Bearer ${token}` } });
+  async #call(method, form = {}, { token = this.bot, ok = [], once = false, tries, timeoutMs, signal } = {}) {
+    const r = await request(`Slack: ${method}`, `${api("https://slack.com/api", "/slack", this.env)}/${method}`, { method: "POST", form, once, tries, timeoutMs, signal, headers: { Authorization: `Bearer ${token}` } });
     if (r.data?.ok || ok.includes(r.data?.error)) return r.data;
     const code = r.data?.error ?? `HTTP ${r.status}`;
     const say = code === "missing_scope" ? `the app lacks a permission (${r.data.needed}). Install it again from its settings page, with the scopes ${SCOPES.join(", ")}` : FATAL.has(code) ? `a token isn't valid (any more): ${code}. Run collab bot login slack` : code;
@@ -113,6 +113,21 @@ export class Slack {
       out[which] = { id: c.id, name: c.name, made: Boolean(r.ok) };
     }
     return out;
+  }
+
+  // Brings a person into a public channel: Slack shows a channel in the sidebar only to its members.
+  // Who is in a private one is for its owner to say. Returns Slack's reason when it won't do that for
+  // this person, and throws what may work later: one short try, because the caller comes back.
+  async invite(channel, user) {
+    const quick = { tries: 1, timeoutMs: 5000 };
+    try {
+      const { is_private: hidden } = (await this.#call("conversations.info", { channel }, quick)).channel;
+      if (!hidden) await this.#call("conversations.invite", { channel, users: user }, { ok: ["already_in_channel"], ...quick });
+      return null;
+    } catch (e) {
+      if (e.status !== 200 || e.fatal || MAYBE.has(e.code)) throw e;
+      return e.code;
+    }
   }
 
   async #find(name) {

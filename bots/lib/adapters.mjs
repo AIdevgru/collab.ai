@@ -7,6 +7,9 @@
 //   openChannels(server, { bots, po }, { topics, people })
 //                            finds or makes the two channels: { bots: { id, name, made }, po: ... }
 //   channelLink(server, id)  a link to a channel, or null
+//   invite(channel, user)    brings a person into a channel, by their id: null, or why the platform
+//                            won't. Only on a platform that doesn't show people a channel they may
+//                            read until they are in it
 //   start({ onMessage, onUp, signal })
 //                            stays connected until the signal; rejects when it can't be (fatal)
 //   post(channel, { text, as, ping, thread, sent, onPart, since })
