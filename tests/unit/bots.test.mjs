@@ -29,14 +29,22 @@ describe("rules: what a line in the chat asks for", () => {
     assert.deepEqual(rules.channelNames("acme/app", null, { po: "#Product Owner!" }), { bots: "app-bots", po: "product-owner" });
   });
 
+  test("which message came first, also of two in the same millisecond", () => {
+    const [a, b] = ["1587924186687471716", "1587924186687471717"]; // Discord's
+    assert.equal(Number(a), Number(b), "as numbers they are the same");
+    assert.ok(rules.order(a, b) < 0 && rules.order(b, a) > 0 && rules.order(a, a) === 0);
+    assert.ok(rules.order("1767124800.000200", "1767124800.000100") > 0, "Slack's");
+    assert.ok(rules.order("1767124800123", "1767124800124") < 0, "Teams'");
+  });
+
   test("a command is one the bot knows, alone on its line", () => {
     assert.deepEqual(rules.parseCommand(" !supervisor  codex-birch "), { cmd: "supervisor", arg: "codex-birch" });
     assert.deepEqual(rules.parseCommand("!HELP"), { cmd: "help", arg: "" });
     for (const t of ["!important: fix this", "!help:", "help", "so !who", "", null]) assert.equal(rules.parseCommand(t), null, String(t));
-    const t0 = Date.now();
+    const t0 = process.cpuUsage(); // not the clock: the machine may be busy with something else
     rules.parseCommand(`!who${" ".repeat(100_000)}x`);
     plain("<at".repeat(100_000));
-    assert.ok(Date.now() - t0 < 2000, "no text keeps the bot busy");
+    assert.ok(process.cpuUsage(t0).user / 1000 < 2000, "no text keeps the bot busy");
   });
 
   test("an agent is addressed by its name at the start, with a colon, a comma or an @", () => {

@@ -33,7 +33,7 @@ const IDLE_MS = 8 * 3_600_000; // no agent seen for this long: the room closes u
 const refused = (e) => e.name === "ChatError" && !e.network && (e.refused || e.status === 400 || e.status === 413);
 const NO_THREAD = new Set(["thread_not_found", "cannot_reply_to_message", "message_not_found"]);
 // Ids grow with time on all three platforms.
-const byTime = (a, b) => Number(a.id) - Number(b.id);
+const byTime = (a, b) => rules.order(a.id, b.id);
 
 export class Room {
   // config: rooms/<key>.json. repo: { call(op, args) }. chat: an adapter. save: keeps the state.
@@ -196,7 +196,7 @@ export class Room {
         const list = await this.chat.history(this.channels[which].id, at.from, { threads: this.threads(which, first ? THREADS.connect : THREADS.regular) });
         for (const m of list) if (this.take(m) && this.now() - Date.parse(m.at) > LATE_MS) late = true;
         const newest = list.at(-1)?.id;
-        if (newest && Number(newest) > Number(at.to ?? at.from)) this.state.sweep[which] = { from: at.to ?? at.from, to: newest };
+        if (newest && rules.order(newest, at.to ?? at.from) > 0) this.state.sweep[which] = { from: at.to ?? at.from, to: newest };
       }
     }
     if (late && !first) this.chat.renew?.();
@@ -599,7 +599,8 @@ export class Room {
     const about = this.postedAt(item.replyTo);
     // The supervisor asked something: this is the answer, when it is a reply to it, or when that was
     // the last thing it asked here, this was written after it, and nothing says otherwise.
-    const last = () => open.find((m) => m.n === state.lastAsk && m.from === boss && Number(item.id) > Number(state.posted[m.n]?.id ?? Infinity));
+    const later = (post) => Boolean(post) && rules.order(item.id, post) > 0;
+    const last = () => open.find((m) => m.n === state.lastAsk && m.from === boss && later(state.posted[m.n]?.id));
     const asked = item.again ? null : item.answers ?? (open.find((m) => m.n === about?.n) ?? (about ? null : last()))?.n;
     if (asked) {
       item.answers = asked;
