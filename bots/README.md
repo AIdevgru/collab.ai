@@ -33,7 +33,7 @@ It goes one step at a time, checks each token with Slack before it goes on, and 
 
 Then connect a repo with `/collab --slack`, which makes the channels, and send the `!pair` line the command gave you as a message in the new `-po` channel, in Slack. It isn't a command for a terminal.
 
-It uses Socket Mode, so it needs no public address. The channels are public in the workspace: everyone in it can read them. For private ones, make the two channels yourself, invite the bot, and run `/collab --slack`: channels with the right names are used as they are.
+It uses Socket Mode, so it needs no public address. The channels are public in the workspace: everyone in it can read them. Slack shows a channel in the sidebar only to its members, so the bot adds you to both as soon as you may write to the agents, for every repo that this machine's bot serves. It does that once: if you leave a channel, you stay out. Anyone else finds the channels in Slack's channel browser and joins. For private ones, make the two channels yourself, invite the bot and whoever should see them (the bot adds nobody to a private channel), and run `/collab --slack`: channels with the right names are used as they are.
 
 ### Teams (beta): `collab bot login teams`
 

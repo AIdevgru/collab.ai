@@ -187,7 +187,10 @@ class FakeSlack {
   bot = "xoxb-test-bot-token-1";
   app = "xapp-test-app-token-1";
   channels = [{ id: "C1", name: "general", is_member: false }];
-  users = { U42: { id: "U42", name: "zoe", profile: { display_name: "Zoe" } } };
+  users = { U42: { id: "U42", name: "zoe", profile: { display_name: "Zoe" } }, U77: { id: "U77", name: "kim", is_restricted: true, profile: { display_name: "Kim" } } };
+  people = {}; // channel id -> the people in it
+  inviteSays = null; // an error every invite gets, or a number: an HTTP status
+  invites = 0;
   messages = [];
   reactions = [];
   sockets = new Set();
@@ -241,6 +244,20 @@ class FakeSlack {
     }
     if (method === "conversations.list") return ok({ channels: this.channels });
     if (method === "conversations.join") return (this.channels.find((c) => c.id === body.channel).is_member = true), ok();
+    if (method === "conversations.info") return ok({ channel: { is_private: false, ...this.channels.find((c) => c.id === body.channel) } });
+    if (method === "conversations.invite") {
+      this.invites++;
+      if (typeof this.inviteSays === "number") return [this.inviteSays, {}];
+      if (this.inviteSays) return no(this.inviteSays);
+      const user = this.users[body.users];
+      const all = (this.people[body.channel] ??= []);
+      if (!this.channels.find((c) => c.id === body.channel)?.is_member) return no("not_in_channel");
+      if (!user) return no("user_not_found");
+      if (user.is_restricted) return no("user_is_restricted");
+      if (all.includes(user.id)) return no("already_in_channel");
+      all.push(user.id);
+      return ok({ channel: { id: body.channel } });
+    }
     if (method === "conversations.setTopic") return no("missing_scope", { needed: "channels:write.topic" }); // it must not stop anything
     if (method === "conversations.history") return ok({ messages: this.messages.filter((m) => m.channel === body.channel && Number(m.ts) > Number(body.oldest) && !m.thread_ts).reverse() });
     if (method === "conversations.replies") return ok({ messages: this.messages.filter((m) => m.channel === body.channel && (m.ts === body.ts || (m.thread_ts === body.ts && Number(m.ts) > Number(body.oldest)))) });

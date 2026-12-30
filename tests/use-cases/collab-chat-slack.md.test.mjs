@@ -6,7 +6,8 @@ import { world } from "../helpers/world.mjs";
 
 const { runHost } = await import("../../bots/lib/host.mjs");
 const files = await import("../../bots/lib/files.mjs");
-const { MANIFEST } = await import("../../bots/lib/slack.mjs");
+const { MANIFEST, Slack } = await import("../../bots/lib/slack.mjs");
+const { Room } = await import("../../bots/lib/room.mjs");
 
 const hosts = [];
 function startHost(p, { env }) {
@@ -92,11 +93,102 @@ describe("Slack", () => {
     assert.match(out, /Your user got a line that starts with !pair in their terminal, and sends it as a message in #ws-po, in Slack itself\. If they don't have it any more/);
     assert.match(out, /#ws-bots: what the agents write/);
     assert.match(out, /#ws-po \(new\): the product owner's channel\. You are the supervisor/);
-    assert.match(out, /Everyone in the workspace can read these channels/);
+    assert.match(out, /Everyone in the workspace can read these channels\. Slack shows them in the sidebar only to their members: the bot adds whoever may write/);
     assert.match(out, /Nobody may write to the agents there yet/);
     assert.equal(s.channel("ws-bots").is_member, true, "it joined the channel that was there");
     s.say("ws-po", `!pair ${code}`);
     await until("Zoe is let in", () => said("ws-po", /You can write to the agents now/));
+  });
+
+  const inIt = (name, id) => (s.people[s.channel(name)?.id] ?? []).includes(id);
+  const invited = (name) => files.loadState("slack", files.rooms("slack")[0].key)?.invited?.[s.channel(name).id] ?? {};
+  const connect = (...more) => claude.run("join", "--tool", "claude", "--slack", ...more);
+
+  test("2: whoever is let in is added to both channels, once", async () => {
+    await until("Zoe is in both", () => inIt("ws-po", "U42") && inIt("ws-bots", "U42"));
+    await until("that is kept", () => "U42" in invited("ws-po") && "U42" in invited("ws-bots"));
+
+    // Zoe leaves one, Kim may write but is a guest, and an agent connects again.
+    s.people[s.channel("ws-bots").id] = [];
+    files.allow("slack", [{ id: "U77", name: "Kim" }]);
+    const out = await connect();
+    assert.match(out, /May write to the agents there: Zoe, Kim\./);
+    assert.match(out, /Slack doesn't let the bot add these people to the channels[^\n]*: Kim \(#ws-(po|bots): user_is_restricted, #ws-(po|bots): user_is_restricted\)\./);
+    assert.equal(inIt("ws-bots", "U42"), false, "Zoe left, and stays out");
+
+    // Kim is no guest any more: the next connection asks Slack again, and has nothing to report.
+    s.users.U77.is_restricted = false;
+    assert.doesNotMatch(await connect(), /doesn't let the bot add/);
+    assert.ok(inIt("ws-po", "U77") && inIt("ws-bots", "U77"));
+
+    // Taken off the list and let in again.
+    files.disallow("slack", "U77");
+    files.disallow("slack", "U42");
+    await until("nobody is on the list", () => !Object.keys(invited("ws-bots")).length);
+    files.allow("slack", [{ id: "U42", name: "Zoe" }], { again: true });
+    await until("Zoe is back in", () => inIt("ws-bots", "U42"));
+  });
+
+  test("2: a repo that moves to other channels takes Zoe along, and what it knew about the old ones stays behind", async () => {
+    const old = files.loadState("slack", files.rooms("slack")[0].key);
+    assert.ok(old.roster);
+    await connect("--po-channel", "ws-owner");
+    // The bot was running: its last save about the old channels may come after they were given up.
+    await until("Zoe is in the new one", () => inIt("ws-owner", "U42"));
+    await until("the agents are listed there", () => said("ws-owner", /claude-otter/));
+    const [cfg] = files.rooms("slack");
+    const late = new Room({ config: cfg, state: old, chat: {}, save: () => {} });
+    assert.deepEqual([late.state.invited, late.state.roster], [{}, undefined], "a late save of the old room counts for nothing");
+    await connect("--po-channel", "ws-po");
+    await until("and back", () => files.rooms("slack")[0].channels.po.name === "ws-po" && "U42" in invited("ws-po"));
+  });
+
+  test("2: nobody is added to a private channel, and Slack's trouble isn't a refusal", async () => {
+    const chat = new Slack({ bot: s.bot, app: s.app }, { env: { COLLAB_BOT_API: fake.url } });
+    const { id } = s.channel("ws-po");
+    s.channels.push({ id: "C8", name: "secret", is_member: true, is_private: true });
+    s.invites = 0;
+    assert.equal(await chat.invite("C8", "U42"), null);
+    assert.equal(s.invites, 0);
+    s.inviteSays = "user_is_restricted";
+    assert.equal(await chat.invite(id, "U42"), "user_is_restricted");
+    s.invites = 0;
+    for (const [says, fatal] of [["internal_error", false], ["token_revoked", true], [503, false]]) {
+      s.inviteSays = says;
+      await assert.rejects(chat.invite(id, "U42"), (e) => e.name === "ChatError" && e.fatal === fatal);
+    }
+    assert.equal(s.invites, 3, "one try each");
+    s.inviteSays = null;
+  });
+
+  test("2: when Slack has trouble the bot tries again a minute later", async () => {
+    let now = Date.parse("2026-12-30T12:00:00Z");
+    const calls = [];
+    let bad = Object.assign(new Error("internal_error"), { status: 200 });
+    const chat = { invite: async (channel, user) => { calls.push(`${channel} ${user}`); if (bad) throw bad; return null; } };
+    const [config] = files.rooms("slack");
+    const [po, bots] = [config.channels.po.id, config.channels.bots.id];
+    // A room from before there was such a list.
+    const { invited: _, places, ...before } = files.loadState("slack", config.key);
+    assert.equal(places, `${po} ${bots}`);
+    const room = new Room({ config, state: before, chat, save: () => {}, now: () => now });
+    assert.deepEqual(room.state.roster, before.roster, "it keeps what the older version knew");
+    await room.bringIn();
+    await room.bringIn();
+    assert.equal(calls.length, 2, "each channel by itself, and not again at once");
+    bad = Object.assign(new Error("too many requests"), { status: 429, retryMs: 90_000 });
+    now += 61_000;
+    await room.bringIn();
+    assert.equal(calls.length, 3, "the rest would meet the same");
+    now += 61_000;
+    await room.bringIn();
+    assert.equal(calls.length, 3, "Slack said how long");
+    bad = null;
+    now += 30_000;
+    await room.bringIn();
+    await room.bringIn();
+    assert.deepEqual(calls.slice(3), [`${po} U42`, `${bots} U42`]);
+    assert.deepEqual(room.state.invited, { [po]: { U42: null }, [bots]: { U42: null } });
   });
 
   test("3 and 5: names, threads, and Markdown that reads right", async () => {

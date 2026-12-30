@@ -39,7 +39,13 @@ export class Room {
     Object.assign(this, { config, chat, repo, log, now });
     this.platform = config.platform;
     this.save = () => save(this.state);
-    this.state = { tip: null, seen: [], posted: {}, asks: {}, queue: [], done: [], told: {}, strangers: [], sweep: {}, full: {}, parts: null, touchedAt: null, supervisor: null, names: null, ...state, rev: config.rev, ready: false, error: null, ended: null, version: VERSION };
+    // What the bot remembers is about these two channels. Whoever connects the repo to others deletes
+    // the old state, but the room before this one may have saved it once more.
+    const places = `${config.channels.po.id} ${config.channels.bots.id}`;
+    if (state?.places && state.places !== places) state = null;
+    this.state = { tip: null, seen: [], posted: {}, asks: {}, queue: [], done: [], told: {}, strangers: [], invited: {}, sweep: {}, full: {}, parts: null, touchedAt: null, supervisor: null, names: null, ...state, places, rev: config.rev, ready: false, error: null, ended: null, version: VERSION };
+    // Whom the platform didn't let in: a new start asks again.
+    for (const list of Object.values(this.state.invited)) for (const id of Object.keys(list)) if (list[id]) delete list[id];
     this.view = null; // the inbox at the last look
     this.sweptAt = 0;
     this.agentAt = this.now();
@@ -183,6 +189,7 @@ export class Room {
     if (look.agents) await this.mirror(look);
     await this.drain();
     await this.watch();
+    await this.bringIn(); // last: no post waits for it
     if (!this.state.ready) {
       this.state.ready = true;
       this.save();
@@ -232,6 +239,35 @@ export class Room {
 
   get workers() {
     return this.view?.agents ?? [];
+  }
+
+  // Brings whoever may write to the agents into both channels, where the platform doesn't show a
+  // channel to anyone else: the posts would be there, and nobody would see them. Once for each person
+  // and channel, so that whoever leaves one stays out. invited: channel id -> person's id -> null, or
+  // why the platform won't.
+  async bringIn() {
+    if (!this.chat.invite || this.now() < (this.inviteAt ?? 0)) return;
+    const { invited } = this.state;
+    const allowed = files.allowed(this.platform);
+    for (const which of ["po", "bots"]) {
+      const { id: channel } = this.channels[which];
+      const list = (invited[channel] ??= {});
+      // Taken off the list and let in again: that is a new start.
+      for (const id of Object.keys(list)) if (!Object.hasOwn(allowed, id)) delete list[id];
+      for (const id of Object.keys(allowed)) {
+        if (Object.hasOwn(list, id) || !files.mayWrite(this.platform, id)) continue;
+        try {
+          list[id] = await this.chat.invite(channel, id);
+        } catch (e) {
+          this.log(`${inbox.line1(allowed[id], 40)} could not be added to ${this.where(which)} yet: ${e.message}`);
+          this.inviteAt = this.now() + Math.max(60_000, e.retryMs ?? 0);
+          if (e.status !== 200 || e.fatal) return; // the others would only meet the same
+          continue;
+        }
+        if (list[id]) this.log(`${inbox.line1(allowed[id], 40)} could not be added to ${this.where(which)}: ${list[id]}`);
+        this.save();
+      }
+    }
   }
 
   // Who is here and who answers: a supervisor that left is replaced, and both channels are told.

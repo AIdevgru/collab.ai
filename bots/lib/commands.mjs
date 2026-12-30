@@ -137,9 +137,14 @@ async function connectOne(ctx, rec, p, flags, io) {
   if (betaNote(p)) out.push(betaNote(p));
   if (who.note) out.push(who.note);
   if (p === "discord" && (channels.bots.made || channels.po.made)) out.push("The new channels are private: only the bot's owner and the server's administrators see them. Let others in on Discord.");
-  if (p !== "discord" && (channels.bots.made || channels.po.made)) out.push(`Everyone in ${p === "slack" ? "the workspace" : "the team"} can read these channels.`);
+  if (p !== "discord" && (channels.bots.made || channels.po.made)) out.push(`Everyone in ${p === "slack" ? "the workspace" : "the team"} can read these channels.${p === "slack" ? " Slack shows them in the sidebar only to their members: the bot adds whoever may write to the agents." : ""}`);
   const people = peopleOf(p);
   out.push(people.length ? `May write to the agents there: ${people.join(", ")}. For someone else, your user runs: ${command()} bot pair ${p}` : `Nobody may write to the agents there yet. ${files.pairWaits(p) ? `Your user got a line that starts with !pair in their terminal, and sends it as a message in ${n.po}, in ${label} itself. If they don't have it any more, this makes a new one, in a terminal of their own: ${command()} bot pair ${p}` : `Your user runs this in a terminal of their own, and sends the line it gives as a message in ${n.po}, in ${label} itself: ${command()} bot pair ${p}`}`);
+  // They would look for the channels in vain.
+  const notIn = {};
+  for (const c of Object.values(cfg.channels)) for (const [id, why] of Object.entries(s?.invited?.[c.id] ?? {})) if (why) (notIn[id] ??= []).push(`#${c.name}: ${inbox.line1(why, 60)}`);
+  const outside = Object.entries(notIn).map(([id, why]) => `${inbox.line1(files.allowed(p)[id] ?? id, 40)} (${why.join(", ")})`);
+  if (outside.length) out.push(`${label} doesn't let the bot add these people to the channels, so their sidebar doesn't show the channels: ${outside.join("; ")}. Somebody who manages the ${label} workspace adds them.`);
   if (cfg.public) out.push("This repo is public, and what is written in the PO channel goes into its git history: tell your user.");
   if (boss === rec.name) out.push(`What the product owner writes comes to you as an ask from ${cfg.name}. Answer it with collab reply; tell or ask them something with collab send ${cfg.name}. Keep the others at work too: look at collab who, give whoever holds nothing the next piece, and ask what is in the way where nothing moves (the skill's part "The supervisor").`);
   if (s?.error) out.push(`But: ${s.error}`);
