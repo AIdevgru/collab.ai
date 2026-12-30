@@ -25,6 +25,7 @@ import { FRAME } from "./inbox.mjs";
 import { readJson, updateRecord, usageCacheFile, usageCommands, writeJson } from "./machine.mjs";
 import { bestEffort, command, look, setOpen, setPaused } from "./mail.mjs";
 import * as store from "./store.mjs";
+import { heldBy, short } from "./tasks.mjs";
 
 export const CMD_MS = 5000; // a usage command gets this long
 const OWN_MS = 2 * 60_000; // a command's reading is kept this long ...
@@ -152,10 +153,13 @@ const sameReset = (a, b) => (a ?? null) === (b ?? null) || (Boolean(a) && Boolea
 const told = (u, reading) => Boolean(u?.toldAt) && sameReset(u.toldReset, reading.resetsAt);
 
 // What an agent over its limit is told, once for each limit window.
-export function usageLine(rec, reading, asks) {
+export function usageLine(rec, reading, asks, held = []) {
+  const head = `${FRAME} You have used ${Math.floor(reading.pct)}% of your usage (your limit here is ${rec.usage.limit}%). Stop working on your ${asks.length ? "asks" : "task"} now: commit and push your branch, then`;
+  const back = held.length ? `put ${held.map(short).join(", ")} back into the task queue with what is done and what is left: ${command(rec)} task release ${short(held[0])} --body "..."` : "";
+  if (!asks.length) return `${head} ${back}`;
   const list = asks.slice(0, inbox.LISTED).map((m) => `#${m.n}`).join(", ");
   const more = asks.length > inbox.LISTED ? ` and ${asks.length - inbox.LISTED} more` : "";
-  return `${FRAME} You have used ${Math.floor(reading.pct)}% of your usage (your limit here is ${rec.usage.limit}%). Stop working on your asks now: commit and push your branch, then pass each on with what is done and what is left: ${command(rec)} pass ${asks[0].n} --body "...". Asks: ${list}${more}.`;
+  return `${head} pass each on with what is done and what is left: ${command(rec)} pass ${asks[0].n} --body "...". Asks: ${list}${more}.${back ? ` And ${back}` : ""}`;
 }
 
 // The note of an ask the listener passes on for an agent that couldn't.
@@ -182,14 +186,16 @@ export function usageStep(ctx, rec, st, { reading, mode = "tell", now = iso(), p
   if (!rec.usage.over || !sameReset(rec.usage.resetsAt, reset)) out.rec = keep(rec, (u) => { u.over = true; u.overAt ??= now; u.resetsAt = reset; });
   if (push && card && (!paused || !sameReset(card.pausedUntil, reset))) setPaused(ctx, out.rec, true, { ...opts, why: "usage", until: reset });
   const asks = working(st, rec.name);
-  if (!asks.length) return out;
+  const held = heldBy(st, rec.name);
+  if (!asks.length && !held.length) return out;
   const u = out.rec.usage ?? rec.usage;
   if (!told(u, reading)) {
     out.rec = keep(out.rec, (x) => { x.toldAt = now; x.toldReset = reset; });
-    out.text = usageLine(out.rec, reading, asks);
+    out.text = usageLine(out.rec, reading, asks, held);
     return out;
   }
-  if (mode !== "listen" || !push) return out;
+  // A task that isn't put back goes to somebody else like any other that went quiet (tasks.mjs).
+  if (mode !== "listen" || !push || !asks.length) return out;
   const last = Math.max(...[u.toldAt, u.activeAt, out.rec.hookAt].map((t) => Date.parse(t ?? "")).filter(Number.isFinite));
   if (!(Date.parse(now) - last >= PASS_AFTER_MS)) return out;
   // On any failure the asks stay where they are, for the next look.

@@ -19,7 +19,7 @@
 // It also writes the launcher ~/.collab/bin/collab.mjs (the one fixed CLI path), the collab and
 // collab.cmd shims, and the manifest ~/.collab/install.json. It never changes PATH or a shell profile.
 // Exit codes: 0 ok, 1 unexpected error, 5 the skill folder is missing.
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -29,6 +29,8 @@ const SCRIPT = fileURLToPath(import.meta.url);
 export const REPO = path.resolve(path.dirname(SCRIPT), "..");
 export const SKILLS_DIR = path.join(REPO, "skills");
 export const SKILL = path.join(SKILLS_DIR, "collab");
+// The chat bots (collab join --discord, --slack, --teams).
+export const BOTS = path.join(REPO, "bots");
 export const MANIFEST_NAME = "install.json";
 
 const LAUNCHER_SOURCE = `#!/usr/bin/env node
@@ -280,14 +282,20 @@ export function install({ home = homedir(), copy = false, dryRun = false, hooks 
   }
   targets.push(path.join(collabDir, "skill"));
 
+  // The chat bots are found beside the linked skill, in the repo; a copy needs its own.
+  const jobs = targets.map((dest) => ({ dest, src: SKILL }));
+  const botsDest = path.join(collabDir, "bots");
+  if (copy) jobs.push({ dest: botsDest, src: BOTS });
+  else if (prevCopies.has(botsDest) && existsSync(botsDest)) act(`remove previous copy ${botsDest}`, () => rmSync(botsDest, { recursive: true, force: true }));
+
   const links = [];
-  for (const dest of targets) {
+  for (const { dest, src } of jobs) {
     const kind = copy ? "copy" : "link";
-    links.push({ dest, src: SKILL, kind });
+    links.push({ dest, src, kind });
     const st = lstatOrNull(dest);
     const cur = linkTarget(dest);
     const ensureParent = () => mkdirSync(path.dirname(dest), { recursive: true });
-    if (st && !copy && cur !== null && sameDir(cur, SKILL)) {
+    if (st && !copy && cur !== null && sameDir(cur, src)) {
       actions.push(`already linked: ${dest}`);
       continue;
     }
@@ -304,14 +312,14 @@ export function install({ home = homedir(), copy = false, dryRun = false, hooks 
       }
     }
     if (copy) {
-      act(`copy ${SKILL} to ${dest}`, () => {
+      act(`copy ${src} to ${dest}`, () => {
         ensureParent();
-        cpSync(SKILL, dest, { recursive: true, filter: (p) => !/[\\/](node_modules|\.git)([\\/]|$)/.test(p) });
+        cpSync(src, dest, { recursive: true, filter: (p) => !/[\\/](node_modules|\.git)([\\/]|$)/.test(p) });
       });
     } else {
-      act(`link ${dest} -> ${SKILL}`, () => {
+      act(`link ${dest} -> ${src}`, () => {
         ensureParent();
-        makeLink(SKILL, dest);
+        makeLink(src, dest);
       });
     }
   }
@@ -414,6 +422,14 @@ export function uninstall({ home = homedir(), dryRun = false } = {}) {
     const r = inHome(home, (o) => uninstallHooks(tool, { ...o, dryRun }));
     if (r.status === "removed") actions.push(`${pre}take ${tool}'s between-turns hook out of ${r.file}`);
     else if (r.status === "unreadable") notes.push(`left ${r.file} alone (${r.why}); take collab's hooks out of it by hand`);
+  }
+
+  // A chat bot that runs stops when its claim on the platform is gone. Its tokens are the person's.
+  const chat = path.join(home, ".collab", "chat");
+  for (const p of existsSync(chat) ? readdirSync(chat) : []) {
+    const claim = path.join(chat, p, "bot.json");
+    if (existsSync(claim)) act(`stop the ${p} bot`, () => rmSync(claim, { force: true }));
+    if (existsSync(path.join(chat, p, "creds.json"))) notes.push(`the ${p} bot's tokens are still in ${path.join(chat, p)}: delete that folder if you don't need them`);
   }
 
   for (const l of m.links ?? []) {

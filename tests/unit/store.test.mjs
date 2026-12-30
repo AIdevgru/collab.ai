@@ -505,6 +505,9 @@ test("changes: what each commit did to the messages, and whose card it removed",
       ["bob left", "bob", ["bob"], [["D", "bob", "new", 1, true]]],
     ]);
     assert.ok(commits.every((c) => c.at === new Date(c.at).toISOString()));
+    const parent = sh(["rev-parse", `${tip}^`], ctx.common);
+    assert.deepEqual(store.changes(ctx, tip, { after: parent }).commits, commits.slice(-1), "after: only what came since that commit");
+    assert.deepEqual(store.changes(ctx, tip, { after: tip }).commits, []);
     const newest = store.changes(ctx, tip, { max: 1 });
     assert.equal(newest.truncated, true);
     assert.deepEqual(newest.commits.map((c) => c.subject), ["bob left"]);

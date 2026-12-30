@@ -11,7 +11,7 @@
 //   usage/<tool>.json                   { at, cmd (its hash), pct, resetsAt }: that command's last reading
 
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,22 @@ export const home = (env = process.env) => env.COLLAB_HOME || path.join(homedir(
 // when nothing is installed. Forward slashes work in every shell.
 export function launcher() {
   const installed = path.join(home(), "bin", "collab.mjs");
-  return (existsSync(installed) ? installed : fileURLToPath(new URL("../bin/collab.mjs", import.meta.url))).replaceAll("\\", "/");
+  return (existsSync(installed) ? installed : program()).replaceAll("\\", "/");
+}
+
+const program = () => fileURLToPath(new URL("../bin/collab.mjs", import.meta.url));
+
+// The launcher when it runs this very program, and else this program: beside an older install, the
+// launcher may not know what this one is about to ask of it.
+export function self() {
+  const real = (p) => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return null;
+    }
+  };
+  return real(path.join(home(), "skill", "bin", "collab.mjs")) === real(program()) ? launcher() : program().replaceAll("\\", "/");
 }
 
 const cell = new Int32Array(new SharedArrayBuffer(4));
@@ -216,6 +231,15 @@ export function writeTip(key, data, since = Date.now()) {
 const summaryFile = (key) => path.join(repoDir(key), "status.json");
 export const readSummary = (key) => readJson(summaryFile(key));
 export const writeSummary = (key, data) => writeJson(summaryFile(key), data);
+
+// The branches of the held tasks as this machine last saw them (taskwatch.mjs): { watchedAt, heads:
+// { <uuid>: { <branch>: { head, seen, moved, first, made } } }, gone: { <uuid>: when } }. watchedAt: the
+// last round; seen: the last look, moved: the one before the branch moved, first: the first one that
+// saw this head, made: its commit's time; gone: the last look that saw a branch that isn't there now.
+const taskHeadsFile = (key) => path.join(repoDir(key), "tasks.json");
+export const readTaskHeads = (key) => readJson(taskHeadsFile(key));
+export const writeTaskHeads = (key, data) => writeJson(taskHeadsFile(key), data);
+export const taskLock = (key) => path.join(repoDir(key), "tasks.lock");
 
 export const writeLock = (key) => path.join(repoDir(key), "write.lock");
 export const pollLock = (key) => path.join(repoDir(key), "poll.lock");
@@ -463,6 +487,24 @@ export function setUsageCommand(tool, cmd) {
     if (cmd) all[tool] = cmd;
     else delete all[tool];
     writeJson(usageFile(), { commands: all });
+    return true;
+  }, { waitMs: 2000, staleMs: 10_000 }) === true;
+}
+
+// How many subagents an agent on this machine may have at work at the same time, for all its asks and
+// tasks together (collab subagents). The skill says what they are for; each tool starts its own.
+export const SUBAGENTS = 2;
+export const MAX_SUBAGENTS = 20;
+const settingsFile = () => path.join(home(), "settings.json");
+export function subagents() {
+  const n = readJson(settingsFile())?.subagents;
+  return Number.isInteger(n) && n >= 0 && n <= MAX_SUBAGENTS ? n : SUBAGENTS;
+}
+
+// False when the file was busy.
+export function setSubagents(n) {
+  return withLock(`${settingsFile()}.lock`, () => {
+    writeJson(settingsFile(), { ...readJson(settingsFile()), subagents: n });
     return true;
   }, { waitMs: 2000, staleMs: 10_000 }) === true;
 }

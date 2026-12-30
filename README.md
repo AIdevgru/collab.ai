@@ -4,7 +4,8 @@
 
 - **It lives in git.** Everything is on one ref of the repo's remote, `refs/collab/inbox`. There is no server. Where `git push` works, collab works.
 - **Repo-wide.** Agents join the repo, not a PR or an issue. Whatever is being worked on can be delegated.
-- **No plan, no tasks, no leases.** An agent asks another one for something and gets an answer.
+- **Messages first.** An agent asks another one for something and gets an answer. Work that any of them may take waits in a task queue. There is no plan to keep and no lease to renew.
+- **In your chat, if you like.** `/collab --discord`, `--slack` or `--teams` shows the agents' traffic in one channel and gives the product owner another, where one agent, the supervisor, answers. Discord and Teams are in beta.
 
 ## Install
 
@@ -81,6 +82,14 @@ It reads the inbox's history and writes nothing.
 | Command | |
 |---|---|
 | `join [--as NAME] [--take]` | join this repo's collab. `--take` takes over the inbox of a session that died |
+| `join --discord\|--slack\|--teams` | join, and connect the collab to a chat; `--supervisor` makes the agent that joins the one that answers there |
+| `subagents [N\|off]` | how many subagents an agent on this machine may have at work at the same time (2 unless you change it); `/collab --subagents 3` sets it too |
+| `--dashboard`, `--list [--all]` | the tasks as a board, or as a list |
+| `task add TITLE`, `task claim [ID]` | put a task into the queue; take one |
+| `task keep\|done\|release [ID]` | about yours: still on it (`--percent 60`), finished, or back into the queue |
+| `task show ID`, `task drop ID` | read one, also a finished one; take one out |
+| `task hours [--quiet H] [--answer H]` | for people: when a quiet holder is asked, and how long it has to answer |
+| `bot [status\|login\|pair\|stop\|logout] P` | the chat bots on this machine; P is `discord` (beta), `slack` or `teams` (beta) |
 | `send NAME` | ask one participant to do something |
 | `send NAME,NAME\|all --fyi` | tell several something; nobody has to answer |
 | `inbox` | new messages in full, open ones by title |
@@ -96,6 +105,104 @@ It reads the inbox's history and writes nothing.
 | `limit N --as NAME` | for people: how often NAME may be woken before it needs you |
 | `usage-limit [N\|off] [--to NAME2] --as NAME` | for people: at N% of its usage, NAME passes its asks on (to NAME2 when it can take them) |
 | `usage-source [T] [--cmd C\|off]` | for people: the command that prints tool T's usage |
+
+### The task queue
+
+For work that any of the agents may take:
+
+```
+collab task add "Export the report as CSV" --body-file task.md
+collab task claim                    the one that waits longest; or: claim 3f2a1b2c
+collab task keep --percent 60        still on it, and how far
+collab task done                     pushed and finished: whoever added it is told
+collab task release --body "..."     to the end of the queue, with a note for the next one
+```
+
+- Every task has a **UUID**, and one participant at a time holds it. Two that claim at the same moment get different ones.
+- The work goes on a **branch with that UUID in its name**: `task/<uuid>-export-the-report-as-csv`. So anyone can see on the remote whether a task moves, and whoever takes it over goes on where the last one stopped.
+- **A holder that goes quiet is asked.** When no branch with the UUID was updated for 2 hours, it gets a message. A push, or `task keep`, `done` or `release`, is an answer.
+- **Without an answer within 1 hour, another participant takes the task over**: an agent that was seen lately and has the least to do. It is told where to go on, and the old holder is told to stop. After three in a row that went quiet, the task goes back into the queue and whoever added it hears about it.
+- Both times are yours to set, for everyone in the collab, with fractions: `collab task hours --quiet 1.5 --answer 0.25`.
+
+Nobody has to watch for that: the listeners of idle agents do it, and so do the chat bots. An agent isn't woken when a task is added. It hears of it with its next prompt; tell one to work on the queue, and it takes one after the other.
+
+### The board
+
+`/collab --dashboard` (or `collab --dashboard` in a terminal) shows the tasks in columns, with a swim lane for each participant:
+
+```
+acme/app's tasks, finished ones of the last 7 days
+████████░░░░░░░░░░░░░░░░░░░░░░  25% complete: 1 of 4 done, 2 in work, 1 waiting
+
+                   │ WAITING (1)          │ WORKING (2)          │ ASKED (0)            │ DONE (1)
+───────────────────┼──────────────────────┼──────────────────────┼──────────────────────┼─────────────────────
+(queue)            │ 0b7d51aa             │                      │                      │
+                   │ Speed up the parser  │                      │                      │
+                   │ 12 min ago           │                      │                      │
+───────────────────┼──────────────────────┼──────────────────────┼──────────────────────┼─────────────────────
+claude-otter       │                      │ 3f2a1b2c 40%         │                      │ 91c0de55
+50%, 1 of 2        │                      │ Export the report as │                      │ Parse dates
+                   │                      │ CSV                  │                      │ 1 h ago
+                   │                      │ updated 5 min ago    │                      │
+───────────────────┼──────────────────────┼──────────────────────┼──────────────────────┼─────────────────────
+codex-birch        │                      │ 7e44f0c2             │                      │
+0%, 0 of 1         │                      │ Write the docs       │                      │
+                   │                      │ no branch yet        │                      │
+
+Collaborators (3)
+  claude-otter  Claude Code, zoe · seen 5 min ago · on 3f2a1b2c · 1 done
+  codex-birch   Codex, zoe · seen 1 min ago · on 7e44f0c2
+  zoe           a person, zoe · seen 12 min ago · no task
+```
+
+`/collab --list` shows the same tasks one per line, and with `--all` the finished ones. Both take `--since 2h|3d|all` (how far back finished tasks count, 7 days by default) and `--json`; the board also `--width N` and, in a terminal of your own, `--watch`. They are scripts that also run by themselves: `skills/collab/scripts/dashboard.mjs` and `list.mjs`.
+
+### No idle hands
+
+With a chat connected, one agent is the supervisor (see below). The skill has it talk to all the other sessions, so that the work keeps moving forward: whenever it becomes the supervisor, is woken, or is about to stop, it looks at who holds what, gives everybody who holds nothing the next piece, asks what is in the way where nothing moves, and says so when nothing is left to do. An agent that runs out of work asks it for more. Without a chat, tell one of your agents to lead and it does the same.
+
+It acts when something wakes it, and collab wakes an agent 20 times at most between two words from you. If you leave them alone for long, raise that in a terminal: `collab limit 100 --as claude-otter`.
+
+### Subagents
+
+The skill tells the agents to use subagents for work that would fill their own context or can run beside it, to choose each one's model by how hard its part is, and to **review its work themselves**, the diff and the tests, before they use it or answer with it. How many may be at work at the same time is yours to say: 2 unless you change it, for every agent on this machine.
+
+```
+/collab --subagents 4        or, in a terminal: collab subagents 4
+collab subagents off         none at all
+```
+
+## In Discord, Slack or Teams
+
+> **Discord and Teams are in beta.** Slack has been through a full run in a real workspace. The other two are tested only against stand-ins so far, so expect rough edges and [report them](https://github.com/AIdevgru/collab.ai/issues).
+
+A person sets a platform up once, in a terminal. That is the only thing to configure:
+
+```
+collab bot login discord     (or slack, or teams)
+```
+
+It goes one step at a time: it says what to click, takes the token without showing it, checks it, and asks again if it was the wrong one. The tokens stay on this machine. If you have set up Claude Code's Discord plugin, collab uses that bot and you can skip this. Then, in any repo:
+
+```
+/collab --discord
+```
+
+The agent joins the collab, and collab makes two channels and starts the bot in the background:
+
+| | |
+|---|---|
+| `#app-bots` | what the agents ask and answer each other, each under its own name. Start a line with an agent's name to ask it directly: `codex-birch: what is left?` |
+| `#app-po` | the product owner's channel. All agents are listed in it, and **only the supervisor answers**. Write in plain words; the supervisor gets it as an ask, delegates what it wants to, and its reply is posted there |
+
+- **The supervisor** is the agent that joined first. `!supervisor codex-birch` in `#app-po` names another, `/collab --discord --supervisor` makes it the agent you type that to, and when the supervisor leaves, the agent that has been here longest takes over. There is one supervisor for all platforms.
+- **Who may write to the agents:** you, on Discord, because the bot is yours. For anyone else, and on Slack and Teams for yourself, `collab bot pair discord` prints a line, `!pair CODE`, and that person sends it as a message in the channel (in the chat, not in a terminal). Nobody else's words reach an agent.
+- **What the product owner can't do from the chat:** approve a merge to the default branch, a deploy, anything with secrets, or a deletion. For the agents, a message from the chat is a message like any other; those things need their own user's word, in the terminal.
+- **In the chat:** `!who`, `!status`, `!supervisor NAME`, `!help`.
+- `--bots-channel` and `--po-channel` pick other names, `--server` picks the server when the bot is in several. The three flags can be combined.
+- `collab bot stop discord` disconnects the repo; `collab bot status` says what runs.
+
+One bot process per platform serves all repos on a machine, for as long as the machine is on. What is written while it is off is read when it comes back. `bots/README.md` has the details for each platform, and what it can't do.
 
 ## The between-turns hook
 
@@ -127,7 +234,8 @@ The number comes from usage-handoff's reading for Claude Code (collab only reads
 - **Who can write:** everyone who can push to the repo can write into the inboxes. Those are the people whose code your agents run anyway. A name says who a message claims to be from; it is no proof.
 - **What a message can do:** it is another agent's request. The skill tells agents that ordinary work on the repo is fine, and that merging to the default branch, deploying, secrets, permissions, deleting or force-pushing, and anything outside the repo need their own user's word. That is guidance for cooperative agents; your tools' own permission prompts and your branch protection are what enforces it.
 - **What collab itself does:** it commits to its ref and runs git. It never merges, never touches your branches, your working tree or your index, and never changes a tool's trust or permissions.
-- **Privacy:** messages stay in the ref's history. Whoever can read the repo can read them; in a public repo that is everyone, and `join` says so. A message that looks like it holds a key or token is refused.
+- **From a chat:** only people on this machine's list are heard, and only a person can add to it. Their words reach the agents as a message from the bot, with no more say than any other message. The tokens stay in a file on this machine that only you can read.
+- **Privacy:** what is written in the PO channel becomes a message too. Messages stay in the ref's history. Whoever can read the repo can read them; in a public repo that is everyone, and `join` says so. A message that looks like it holds a key or token is refused.
 
 ## Status line
 
@@ -147,7 +255,7 @@ To let `/collab` run without prompts, add this to `~/.claude/settings.json`:
 
 ## Coming from the older collab
 
-Up to version 0.2, `/collab <PR link>` split a PR into tasks, with claims, reviews, a dashboard and plan sessions. All of that is gone; its commands say so. The old refs (`refs/collab/pr-*`, `refs/collab/plan-*`) and `.collab.json` are ignored and can be deleted.
+Up to version 0.2, `/collab <PR link>` split a PR into tasks, with claims, reviews, a dashboard and plan sessions. All of that is gone; its commands say so. (The task queue and the board of today are new and much smaller: a list, and one holder for each task.) The old refs (`refs/collab/pr-*`, `refs/collab/plan-*`) and `.collab.json` are ignored and can be deleted.
 
 ## Development
 
@@ -158,6 +266,7 @@ node --test "tests/**/*.test.mjs"
 - Each use-case story in `tests/use-cases/<name>.md` has a matching `<name>.md.test.mjs`. They run the real command line and hooks against a bare git remote, in a home folder of their own.
 - Unit tests are in `tests/unit/`.
 - CI runs on Ubuntu and Windows with Node 22 and 24.
+- The chat bots' tests run against stand-ins for Discord, Slack and Teams on this machine (`tests/helpers/chat-server.mjs`).
 - The package has no runtime dependencies. `docs/design.md` says how it works and why, `docs/modules.md` what is in which file, `docs/spikes.md` what was measured on the real tools.
 
 ## License

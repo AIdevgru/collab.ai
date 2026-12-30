@@ -1,0 +1,174 @@
+// Use case: tests/use-cases/collab-chat-slack.md
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { chatServer, until } from "../helpers/chat-server.mjs";
+import { world } from "../helpers/world.mjs";
+
+const { runHost } = await import("../../bots/lib/host.mjs");
+const files = await import("../../bots/lib/files.mjs");
+const { MANIFEST } = await import("../../bots/lib/slack.mjs");
+
+const hosts = [];
+function startHost(p, { env }) {
+  const stop = new AbortController();
+  hosts.push({ stop, done: runHost(p, { env, signal: stop.signal, tickMs: 50, beatMs: 100 }) });
+  return true;
+}
+async function killHosts() {
+  for (const h of hosts) h.stop.abort();
+  return Promise.all(hosts.splice(0).map((h) => h.done));
+}
+
+describe("Slack", () => {
+  let w, fake, s, d, claude, codex, zoe, code;
+  const io = { startHost, hostGoneMs: 400 };
+  const said = (name, re, as) => s.posts(name).find((p) => re.test(p.text) && (as === undefined || p.as === as));
+  const got = (a, re) => until(`${a.name} gets ${re}`, async () => { const t = await a.run("inbox"); return re.test(t) && t; });
+
+  before(async () => {
+    w = world();
+    fake = await chatServer();
+    s = fake.slack;
+    d = fake.discord;
+    const only = { COLLAB_BOT_API: fake.url };
+    claude = w.agent("claude", "11111111-bbbb-4aaa-8aaa-000000000001", { extraEnv: { ...only, DISCORD_BOT_TOKEN: d.token }, io });
+    codex = w.agent("codex", "22222222-bbbb-4aaa-8aaa-000000000002", { extraEnv: only, io });
+    const answers = [s.bot, s.app];
+    zoe = w.agent("human", null, { extraEnv: only, io: { ...io, ask: async () => answers.shift() } });
+  });
+  after(async () => {
+    await killHosts();
+    await fake.close();
+    w.cleanup();
+  });
+
+  test("1: tokens of two apps are refused, and nothing is saved", async () => {
+    const mine = s.app;
+    s.app = "xapp-1-A0TWO-1234567890-abcdef";
+    const other = w.agent("human", null, { extraEnv: { COLLAB_BOT_API: fake.url }, io: { ...io, ask: async (q) => (/App-Level/.test(q) ? s.app : s.bot) } });
+    await assert.rejects(other.run("bot", "login", "slack"), (e) => /two different apps: the bot's from A0ONE, this one from A0TWO\.[^\n]*apps\/A0ONE\/general[^\n]*Nothing was saved/.test(e.message) && !e.message.includes(s.app));
+    assert.match(await other.run("bot", "status", "slack"), /not set up/);
+    s.app = mine;
+  });
+
+  test("1: every step is checked before the next, and a wrong paste is asked for again", async () => {
+    const asked = [];
+    const pastes = [s.app, "", "xoxb-another-app-took-this-back", s.bot, s.bot, "xapp-1-A0ONE-without-the-scope", s.app];
+    const slow = w.agent("human", null, { extraEnv: { COLLAB_BOT_API: fake.url }, io: { ...io, ask: async (q) => { asked.push(/Bot User/.test(q) ? "bot" : "app"); return pastes.shift(); } } });
+    const out = await slow.run("bot", "login", "slack");
+    assert.deepEqual(asked, ["bot", "bot", "bot", "bot", "app", "app", "app"]);
+    const order = [
+      /Step 1 of 3: the app\./, /Made one already\? Don't make another\./, /Step 2 of 3: the bot's token\./, /That is an App-Level Token \(xapp-\.\.\.\), which comes in step 3\./, /Nothing was pasted\./,
+      /Slack doesn't take that token \(invalid_auth\)\. Copy the Bot User OAuth Token again\./, /Good: that is the bot collab in Test team\./, /Step 3 of 3/, /Open https:\/\/api\.slack\.com\/apps\/A0ONE\/general/,
+      /That is the bot's token \(xoxb-\.\.\.\) again\./, /lacks the scope connections:write/, /signed in as collab in Test team/,
+    ].map((re) => out.search(re));
+    assert.ok(order.every((at, i) => at >= 0 && (!i || at > order[i - 1])), `${order}: ${out}`);
+    assert.doesNotMatch(out, /xoxb-another|without-the-scope/, "what was pasted isn't shown");
+    await slow.run("bot", "logout", "slack");
+  });
+
+  test("1: a prepared link, two tokens, and a code for the owner", async () => {
+    const no = await zoe.try("bot", "pair", "slack");
+    assert.match(no.err, /Slack is not set up on this machine yet\. First: node ".*" bot login slack/);
+    const out = await zoe.run("bot", "login", "slack");
+    // First the repo, then the code, and the code is for Slack.
+    assert.match(out, /1\. Connect a repo: write \/collab --slack to your agent, or run this in a clone of the repo: node ".*" join --slack\n[\s\S]*2\. Let yourself in[^\n]*in Slack, open the new channel that ends in -po and send this there as a message[\s\S]*!pair [A-Z2-9]{8}\n[\s\S]*not a command: typed into a terminal, it does nothing/);
+    const link = new URL(/https:\/\/api\.slack\.com\/apps\?\S+/.exec(out)[0]);
+    assert.deepEqual(JSON.parse(link.searchParams.get("manifest_json")), MANIFEST);
+    assert.equal(MANIFEST.settings.socket_mode_enabled, true);
+    assert.ok(MANIFEST.display_information.description.length <= 140);
+    assert.match(out, /signed in as collab in Test team/);
+    code = /!pair ([A-Z2-9]{8})/.exec(out)[1];
+    assert.ok(!out.includes(s.bot) && !out.includes(s.app));
+  });
+
+  test("2: /collab --slack makes the channels, or takes the one that is there", async () => {
+    s.channels.push({ id: "C9", name: "ws-bots", is_member: false });
+    await codex.join("--as", "codex-birch");
+    const out = await claude.join("--as", "claude-otter", "--slack");
+    assert.match(out, /Slack: connected as collab in Test team, in Test team\./);
+    assert.doesNotMatch(out, /beta/);
+    // The login's code is still good: nobody is sent for a new one.
+    assert.match(out, /Your user got a line that starts with !pair in their terminal, and sends it as a message in #ws-po, in Slack itself\. If they don't have it any more/);
+    assert.match(out, /#ws-bots: what the agents write/);
+    assert.match(out, /#ws-po \(new\): the product owner's channel\. You are the supervisor/);
+    assert.match(out, /Everyone in the workspace can read these channels/);
+    assert.match(out, /Nobody may write to the agents there yet/);
+    assert.equal(s.channel("ws-bots").is_member, true, "it joined the channel that was there");
+    s.say("ws-po", `!pair ${code}`);
+    await until("Zoe is let in", () => said("ws-po", /You can write to the agents now/));
+  });
+
+  test("3 and 5: names, threads, and Markdown that reads right", async () => {
+    await claude.run("send", "codex-birch", "--subject", "Parser", "--body", "**Now** see [the spec](https://example.com/s?a=1&b=2)\n- one\n<!channel> `a<b`");
+    const ask = await until("the ask", () => said("ws-bots", /asks \*codex-birch\*/, "claude-otter"));
+    assert.match(ask.text, /\*Now\* see <https:\/\/example\.com\/s\?a=1&amp;b=2\|the spec>\n• one\n&lt;!channel&gt; `a&lt;b`/);
+    const n = /#(\d+)/.exec(ask.text)[1];
+    await codex.run("inbox");
+    await codex.run("reply", n, "--body", "On it.");
+    const answer = await until("the answer", () => said("ws-bots", /answers \*claude-otter\*/, "codex-birch"));
+    assert.equal(answer.thread, ask.id, "in the thread of the ask");
+    assert.ok(s.acked.length > 0 && s.acked.every(Boolean), "every event was answered");
+  });
+
+  test("4: the supervisor answers under its name, in the thread the question was in", async () => {
+    const boss = files.loadState("slack", files.rooms("slack")[0].key).supervisor;
+    const who = boss === "claude-otter" ? claude : codex;
+    const q = s.say("ws-po", "How far is <https://example.com|example.com>? <@UBOT> R&amp;D asks");
+    await until("the mark", () => s.reactions.some((r) => r.ts === q.id && r.name === "incoming_envelope"));
+    const inbox = await got(who, /How far is example\.com\?|How far is https:\/\/example\.com\?/);
+    assert.match(inbox, /R&D asks/);
+    assert.match(inbox, /written by Zoe in #ws-po/);
+    await until("the other mark", () => s.reactions.some((r) => r.ts === q.id && r.name === "eyes"));
+    await who.run("reply", /#(\d+) po-slack asks/.exec(inbox)[1], "--body", "Half way.");
+    const a = await until("the answer", () => said("ws-po", /Half way/, boss));
+    assert.match(a.text, /^<@U42> /);
+    assert.equal(a.thread, null);
+    s.say("ws-po", "And the rest?", { thread: a.id });
+    const more = await got(who, /And the rest\?/);
+    assert.match(more, /About your #\d+/);
+    await who.run("reply", /#(\d+) po-slack asks you: And the rest/.exec(more)[1], "--body", "Tomorrow.");
+    assert.equal((await until("the answer in the thread", () => said("ws-po", /Tomorrow/, boss))).thread, a.id);
+  });
+
+  test("6: with Discord beside it there is one supervisor, and each question is answered where it was asked", async () => {
+    const out = await claude.run("join", "--tool", "claude", "--discord", "--supervisor");
+    assert.match(out, /DISCORD_BOT_TOKEN in the environment/);
+    assert.match(out, /You are the supervisor/);
+    await until("Slack knows", () => /\*claude-otter\* [^\n]*is the supervisor\./.test(s.posts("ws-po")[0].text) || said("ws-po", /\*claude-otter\* is the supervisor now/));
+    s.say("ws-po", "!supervisor codex-birch");
+    await until("Discord knows too", () => d.posts("ws-po").some((p) => /\*\*codex-birch\*\* is the supervisor now/.test(p.text)));
+    s.say("ws-po", "Which platform is this?");
+    const inbox = await got(codex, /Which platform/);
+    await codex.run("reply", /#(\d+) po-slack asks you: Which/.exec(inbox)[1], "--body", "Slack, I think.");
+    await until("the answer in Slack", () => said("ws-po", /Slack, I think/, "codex-birch"));
+    assert.ok(!d.posts("ws-po").some((p) => /Slack, I think/.test(p.text)));
+    assert.match(await zoe.run("bot"), /Discord: not set up|Discord: set up/);
+  });
+
+  test("7: what the socket loses is found in the history", async () => {
+    const before = said("ws-po", /Slack, I think/);
+    const q = s.say("ws-po", "Lost on the way", { live: false });
+    s.say("ws-po", "Lost in a thread", { live: false, thread: before.id });
+    for (const ws of s.sockets) ws.send({ type: "disconnect", reason: "refresh_requested" });
+    let inbox = "";
+    await until("both", async () => { inbox += await codex.run("inbox"); return /Lost on the way/.test(inbox) && /Lost in a thread/.test(inbox); });
+    assert.equal(inbox.match(/asks you: Lost on the way/g).length, 1);
+    assert.equal(inbox.match(/asks you: Lost in a thread/g).length, 1);
+    s.event(s.messages.find((m) => m.ts === q.id)); // and now it comes after all
+    await new Promise((r) => setTimeout(r, 400));
+    assert.doesNotMatch(await codex.run("inbox"), /asks you: Lost/);
+    await codex.run("reply", /#(\d+) po-slack asks you: Lost/.exec(inbox)[1], "--body", "Found.");
+    await until("the answer", () => said("ws-po", /Found\./));
+  });
+
+  test("8: a token that was taken back stops the bot, and status says what to do", async () => {
+    s.app = "xapp-another";
+    for (const ws of s.sockets) ws.close();
+    await until("it gave up", () => files.hostAlive("slack") === null);
+    assert.match(await zoe.run("bot", "status", "slack"), /last trouble: Slack: apps\.connections\.open: a token isn't valid[^\n]*collab bot login slack/);
+    const r = await claude.try("join", "--tool", "claude", "--slack");
+    assert.equal(r.code, 5);
+    assert.match(r.err, /a token isn't valid/);
+  });
+});
