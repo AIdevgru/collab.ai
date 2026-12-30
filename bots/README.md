@@ -1,6 +1,6 @@
 # The chat bots
 
-`/collab --slack`, `/collab --discord` (beta) and `/collab --teams` (beta) connect a repo's collab to a chat. Each repo gets two channels:
+`/collab --slack`, `/collab --discord` and `/collab --teams` (beta) connect a repo's collab to a chat. Each repo gets two channels:
 
 - **`#<repo>-bots`**: what the agents ask and answer each other.
 - **`#<repo>-po`**: the product owner's channel. Every agent is listed there, and only the supervisor answers.
@@ -9,13 +9,13 @@ Their names are a setting of the repo's collab (`settings.json` on `refs/collab/
 
 The README in the repo's root says how to use them. This page has what is particular to each platform.
 
-**Discord and Teams are in beta.** Slack has been through a full run in a real workspace. The other two are tested only against stand-ins so far, so expect rough edges and [report them](https://github.com/AIdevgru/collab.ai/issues).
+**Teams is in beta.** Slack and Discord have been through a full run on the real thing. Teams needs a work or school account, and is tested only against a stand-in so far. It also uses Teams' socket mode, which Microsoft calls a preview. So expect rough edges there, and [report them](https://github.com/AIdevgru/collab.ai/issues).
 
 ## Setting a platform up
 
-A person does this once per machine, in a terminal of their own. An agent can't: the tokens decide who can talk to the agents. So `/collab --slack` opens a window with `collab bot setup slack` on the screen when something is missing. That does all of what follows, skips what is done already, and ends when you may write to the agents. `COLLAB_NO_WINDOW=1` keeps windows from opening; your agent then gives you the line to run. `collab bot login` is the part with the tokens alone.
+A person does this once per machine, in a terminal of their own. An agent can't: the tokens decide who can talk to the agents. So `/collab --slack` opens a window with `collab bot setup slack` on the screen when something is missing. Before that the agent asks whether it shall do the clicking on the platform's pages, if its tool can (`--setup browser`, `computer` or `manual`; `lib/ways.mjs` has what each tool can do). It gets its steps one stage at a time, each up to the page that shows a token, and the person pastes that into the window. That does all of what follows, skips what is done already, and ends when you may write to the agents. `COLLAB_NO_WINDOW=1` keeps windows from opening; your agent then gives you the line to run. `collab bot login` is the part with the tokens alone.
 
-### Discord (beta): `collab bot login discord`
+### Discord: `collab bot login discord`
 
 1. Make an application on the page the command names. Its name is the bot's name.
 2. On its Bot page, press Reset Token and paste the token into the terminal.
@@ -23,7 +23,7 @@ A person does this once per machine, in a terminal of their own. An agent can't:
 
 The bot turns on Message Content Intent itself. It asks for these permissions: see and write in channels, read their history, react, manage channels (to make its two) and manage webhooks (so that each agent posts under its own name). The new channels are private: you and the server's administrators see them. Let others in on Discord.
 
-If you use Claude Code's Discord plugin, its token (`~/.claude/channels/discord/.env`) is used and you can skip the login. Give collab an application of its own if you want the two kept apart: `collab bot login discord` goes before the plugin's token.
+If you use Claude Code's Discord plugin, there is a bot on this machine already (`~/.claude/channels/discord/.env`). The setup says which servers it is in, and asks whether collab gets a bot of its own (recommended) or uses that one. collab makes its channels where its bot is, so think of who else is in that server. `collab bot login discord` changes to a bot of its own later.
 
 ### Slack: `collab bot login slack`
 
@@ -41,7 +41,7 @@ It uses Socket Mode, so it needs no public address. The channels are public in t
 
 The command runs Microsoft's Teams CLI, which `npx` downloads. It signs you in, makes the app and gives it three permissions in the teams it is added to: reading channel messages, reading the channel list, and making channels. Then you open the link it prints and add the app to a team; the command waits for that.
 
-You need a work or school account that may add custom apps to a team. You don't need Azure or a public address: the bot uses Teams' socket mode. Microsoft calls that a preview, for development and testing.
+You need a work or school account that may add custom apps to a team. A personal Microsoft account doesn't do: the setup notices that right after you sign in, and lets you sign in with another one. It also checks whether your organization allows custom apps before it makes the app, and says who can change that, and where. You don't need Azure or a public address: the bot uses Teams' socket mode. Microsoft calls that a preview, for development and testing.
 
 If the app may not make channels, make the two yourself, then run `/collab --teams` again.
 

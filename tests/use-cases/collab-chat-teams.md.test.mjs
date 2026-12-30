@@ -17,6 +17,11 @@ function startHost(p, { env }) {
 describe("Teams", () => {
   let w, fake, t, claude, codex, zoe, code;
   const ran = [];
+  let may = { tenant: true, user: false };
+  const others = []; // whether Zoe has another account that may add apps
+  const broken = []; // sign-ins that fail, and what Microsoft says about each
+  const ways = []; // how Zoe goes on then
+  const tenants = []; // where the accounts are from that Zoe signs in with, one after the other
   const io = { startHost, hostGoneMs: 400 };
   const said = (name, re) => t.posts(name).find((p) => re.test(p.text));
   const got = (a, re) => until(`${a.name} gets ${re}`, async () => { const x = await a.run("inbox"); return re.test(x) && x; });
@@ -31,10 +36,12 @@ describe("Teams", () => {
     // Microsoft's command line: what it prints for app create --json.
     const run = (cmd) => {
       ran.push(cmd);
+      if (/ login( |$)/.test(cmd) && broken.length) throw Object.assign(new Error("this did not work"), { code: 3, isCollab: true, brief: broken.shift() });
+      if (/ status --json$/.test(cmd)) return JSON.stringify({ loggedIn: true, username: "zoe@example.com", tenantId: tenants.shift() ?? t.tenant, tdp: { connected: true, sideloading: may } });
       if (!/app create/.test(cmd)) return "";
       return JSON.stringify({ appName: "collab", teamsAppId: "aaaaaaaa-0000-0000-0000-000000000001", botId: t.appId, socketMode: true, installLink: "https://teams.microsoft.com/l/app/x?installAppPackage=true", credentials: { CLIENT_ID: t.appId, CLIENT_SECRET: t.secret, TENANT_ID: t.tenant } }, null, 2);
     };
-    zoe = w.agent("human", null, { extraEnv: only, io: { ...io, run } });
+    zoe = w.agent("human", null, { extraEnv: only, io: { ...io, run, askLine: async (q) => (/Type a/.test(q) ? others.shift() ?? "" : /type b/.test(q) ? ways.shift() ?? "" : "") } });
   });
   after(async () => {
     for (const h of hosts) h.stop.abort();
@@ -43,18 +50,54 @@ describe("Teams", () => {
     w.cleanup();
   });
 
+  test("1: signed in with a personal account: another one is asked for, before an app is made", async () => {
+    tenants.push(...Array(3).fill("9188040d-6c67-4c5b-b112-36a304b66dad"));
+    const r = await zoe.try("bot", "login", "teams");
+    assert.equal(r.code, 2);
+    assert.match(r.out, /That is a personal Microsoft account[^\n]*\nSign in again[^\n]*Use another account/);
+    assert.match(r.err, /personal Microsoft account[^\n]*Nothing was made/);
+    assert.deepEqual(ran.map((c) => c.split("--disable-auto-update ")[1]), ["login", "status --json", "logout", "login --device-code", "status --json", "logout", "login --device-code", "status --json"]);
+    ran.length = 0;
+  });
+
+  test("1: a sign-in that fails isn't the end: a new code, or the browser", async () => {
+    const all = () => ran.splice(0).map((c) => c.split("--disable-auto-update ")[1]);
+    broken.push("no", "expired_token");
+    ways.push("", "b");
+    const r = await zoe.try("bot", "login", "teams");
+    assert.match(r.out, /did not go through[^\n]*good for 15 minutes[^\n]*https:\/\/account\.microsoft\.com/);
+    assert.deepEqual(all(), ["login", "login --device-code", "login", "status --json"], "then it goes on as always");
+    broken.push(...Array(4).fill("no"));
+    assert.notEqual((await zoe.try("bot", "login", "teams")).code, 0);
+    assert.equal(all().length, 4, "but not for ever");
+  });
+
+  test("1: where Zoe may not add apps, that is said before one is made", async () => {
+    const r = await zoe.try("bot", "login", "teams");
+    assert.equal(r.code, 2);
+    assert.match(r.err, /doesn't let you add an app of your own to Teams[^\n]*Nothing was made[^\n]*for you: Users/);
+    assert.ok(!`${r.out}${r.err}`.includes("zoe@example.com"));
+    assert.ok(!ran.some((c) => /app create/.test(c)));
+    ran.length = 0;
+    others.push("a");
+    await zoe.try("bot", "login", "teams");
+    assert.deepEqual(ran.map((c) => c.split("--disable-auto-update ")[1]), ["login", "status --json", "logout", "login --device-code", "status --json"], "another account");
+    ran.length = 0;
+    may = { tenant: true, user: true };
+  });
+
   test("1: Microsoft's command line makes the app; login waits until it is in a team", async () => {
     t.tooNew = 4; // Microsoft lets a new app connect only after a while
     const going = zoe.run("bot", "login", "teams");
     await until("it listens in all three regions", () => t.sockets.size === 3);
     t.install();
     const out = await going;
-    assert.equal(ran.length, 3);
+    assert.equal(ran.length, 4);
     assert.match(ran[0], /teams\.cli@\^3\.1\.0 .*login$/);
-    assert.match(ran[1], /app create .*--teams-managed --messaging-mode socket --json/);
-    assert.match(ran[2], /app rsc set aaaaaaaa-0000-0000-0000-000000000001 --permissions ChannelMessage\.Read\.Group,ChannelSettings\.Read\.Group,Channel\.Create\.Group/);
+    assert.match(ran[2], /app create .*--teams-managed --messaging-mode socket --json/);
+    assert.match(ran[3], /app rsc set aaaaaaaa-0000-0000-0000-000000000001 --permissions ChannelMessage\.Read\.Group,ChannelSettings\.Read\.Group,Channel\.Create\.Group/);
     assert.match(out, /Added to Test team/);
-    assert.match(out, /The Teams bot is in beta/);
+    assert.match(out, /The Teams bot is in beta: [^\n]*collab\.ai\/issues/);
     assert.ok(!out.includes(t.secret), "the secret isn't printed");
     code = /!pair ([A-Z2-9]{8})/.exec(out)[1];
     t.sockets.clear();
@@ -122,6 +165,14 @@ describe("Teams", () => {
     await until("replacements that name the socket before them", () => t.connects.slice(before).filter((c) => c.region === "emea" && /^conn-emea-/.test(c.replaces ?? "")).length >= 1);
     t.say("acme-po", "Still there?");
     await got(claude, /Still there\?/);
+    // Teams closes the old one for the next, which breaks before it is ready: a new one is opened.
+    t.breaks = "emea";
+    await until("both are gone", () => t.breaks === null);
+    const then = t.connects.length;
+    await until("a new one", () => t.connects.slice(then).some((c) => c.region === "emea" && !c.replaces));
+    await until("it is ready", () => t.sockets.get("emea")?.open);
+    t.say("acme-po", "And now?");
+    await got(claude, /And now\?/);
     assert.ok(files.hostAlive("teams"));
   });
 

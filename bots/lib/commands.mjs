@@ -11,7 +11,8 @@ import { runHost, startHost } from "./host.mjs";
 import { askLine, askSecret, howToPair, awaitTeam, login, runCli } from "./login.mjs";
 import { sleep, within } from "./net.mjs";
 import { botName, channelNames, elect, slug } from "./rules.mjs";
-import { letIn, openGuide, prepare, setup, setupLine } from "./setup.mjs";
+import { canOpen, envTokens, letIn, openGuide, prepare, setup, setupLine } from "./setup.mjs";
+import { askWay, stepsFor, waysOf } from "./ways.mjs";
 
 const READY_MS = 25_000; // how long a join waits for the bot to be there
 const PERSON_MS = 75_000; // and for its user to set things up: an agent's tool ends a command after two minutes or so
@@ -90,20 +91,41 @@ function joinLine(rec, p, flags, more = "") {
 }
 
 // What only a person can do. In a terminal of theirs it happens right here. For an agent it happens
-// in a window on its user's screen, and the agent waits for a while. True when it is done; false when
-// it isn't yet, and then the agent was told to run this again.
+// in a window on its user's screen, and the agent waits for a while. Before that its user says who does
+// the clicking on the platform's pages (--setup), where the agent's tool gives them a choice. True when
+// it is done; false when it isn't yet, and then the agent was told what to do and to run this again.
 async function person(p, ctx, rec, flags, io, { why = "" } = {}) {
   const label = CHATS[p];
   if (io.interactive) {
     await prepare(p, io);
     return true;
   }
-  const closed = () => fail(EXIT.PRECONDITION, `${label} is not set up: your user closed the window with the setup before it was done. Ask them whether they want to go on. If so, run this again, which opens it again.`);
+  const closed = () => {
+    const failed = files.lastGuide(p)?.failed;
+    fail(EXIT.PRECONDITION, `${label} is not set up: ${failed ? `the setup in the window on your user's screen did not work: ${failed}\nThe window shows that too. Help them to put it right, but run no command of ${label}'s or Microsoft's for it yourself: it may print a secret. When they want to try again` : "your user closed the window with the setup before it was done. Ask them whether they want to go on. If so"}, run this again, which opens it again.`);
+  };
   if (files.closedGuide(p)) closed();
+  const ways = waysOf(rec.tool);
+  const way = flags.setup ?? (files.guide(p) || ways.length < 2 || !canOpen(io) ? "manual" : null);
+  const again = (w) => joinLine(rec, p, flags, [picked(flags), `--setup ${w}`].filter(Boolean).join(" "));
+  if (!way) {
+    io.out(askWay(p, rec.tool, { why, how: HOW[p], line: again }));
+    return false;
+  }
+  if (!ways.includes(way)) fail(EXIT.PRECONDITION, `--setup ${inbox.line1(String(way), 40)}: here it is ${ways.join(" or ")}`);
   const never = "Never ask for a token in the conversation, and don't handle one yourself.";
   if (!(await openGuide(p, ctx.key, io))) fail(EXIT.PRECONDITION, `${why || `${label} is not set up on this machine yet.`} Your user does that once, in a terminal of their own (${HOW[p]}):\n  ${setupLine(p)}\nThen run this again. ${never}`);
+  const goOn = `run this again right away, as often as it takes: it waits for them, and goes on by itself when they are done:\n  ${way === "manual" && flags.setup === undefined ? joinLine(rec, p, flags, picked(flags)) : again(way)}`;
   for (;;) {
-    if (files.lastGuide(p)?.ready) return true;
+    const g = files.lastGuide(p);
+    if (g?.ready) return true;
+    const steps = g && files.guide(p) && stepsFor(p, rec.tool, way, g.stage, g);
+    const at = `${g?.token} ${g?.stage}`;
+    if (steps && files.told(p) !== at) {
+      files.setTold(p, at);
+      io.out(`${label} is being set up. A window opened on your user's screen, which takes the tokens and says how far it is.\n${steps}\nDone with these, or stopped where they say so? Then ${goOn}\n${never}`);
+      return false;
+    }
     if (!files.guide(p)) {
       files.closedGuide(p); // everyone who waits hears of it, and whoever comes next needn't
       closed();
@@ -111,7 +133,7 @@ async function person(p, ctx, rec, flags, io, { why = "" } = {}) {
     if (Date.now() >= io.personUntil) break;
     await sleep(300);
   }
-  io.out(`${label} is being set up: a window opened on your user's screen that takes them through it, step by step (${HOW[p]}). Tell them to look there. Then run this again right away, as often as it takes: it waits for them, and goes on by itself when they are done:\n  ${joinLine(rec, p, flags, picked(flags))}\n${never}`);
+  io.out(`${label} is being set up: a window opened on your user's screen that takes them through it, step by step (${HOW[p]}). Tell them to look there.${files.lastGuide(p)?.trouble ? ` The last try there failed: ${files.lastGuide(p).trouble}. The window lets them try again; help them if you can.` : ""} Then ${goOn}\n${never}`);
   return false;
 }
 const picked = (flags) => (flags.channel === true ? "--channel" : typeof flags.channel === "string" ? `--channel "${flags.channel.replace(/["\\$`]/g, "")}"` : typeof flags["po-channel"] === "string" ? `--po-channel ${slug(flags["po-channel"], 80)}` : "");
@@ -131,6 +153,7 @@ async function signIn(p, ctx, rec, flags, io) {
         why = p === "teams" ? "The app is not in a team yet." : "The bot is not in a server yet.";
       } catch (e) {
         if (!e.fatal || again) throw e;
+        envTokens(creds, e);
         why = `${e.message}.`;
       }
     } else if (again) fail(EXIT.PRECONDITION, `${CHATS[p]} is still not set up`);
@@ -284,13 +307,16 @@ async function connectOne(ctx, rec, p, flags, io) {
   const own = here?.po.id === channels.po.id ? Boolean(here.po.picked) : !channels.po.made && channels.po.name !== channelNames(ctx.repo, ctx.top).po;
 
   const cfg = {
-    rev: randomBytes(6).toString("hex"), platform: p, key: ctx.key, name: botName(p), epoch, clone: ctx.common, top: ctx.top, repo: ctx.repo,
+    rev: randomBytes(6).toString("hex"), platform: p, key: ctx.key, name: botName(p), tokens: creds.from, epoch, clone: ctx.common, top: ctx.top, repo: ctx.repo,
     public: rec.public ?? null, server, shared: true, channels: { bots: { id: channels.bots.id, name: channels.bots.name }, po: { id: channels.po.id, name: channels.po.name, ...(own ? { picked: true } : {}) } },
   };
   joinBot(ctx, cfg, { take: Boolean(card) });
   const boss = pickBoss(ctx, cfg, rec, { asked: flags.supervisor === true, agent });
   // Another place than before: what the bot remembered was about the old channels.
   if (old && (old.channels.po.id !== cfg.channels.po.id || old.channels.bots.id !== cfg.channels.bots.id)) files.dropState(p, ctx.key);
+  // From here on the room says whose tokens it has, so the choice that nobody was asked for before 0.11.0
+  // has to be written down first (files.creds).
+  if (creds.plugins && !files.usesPlugin()) files.usePlugin(io.env);
   files.saveRoom(p, cfg);
   await ensureHost(p, io);
   const s = await waitReady(p, cfg, io);
@@ -512,7 +538,9 @@ export async function bot({ pos, flags }, over) {
   } else if (what === "logout") {
     people(io, "forgets a chat bot's tokens");
     await stop(p, { all: true }, io);
-    io.out(files.dropCreds(p) ? `${CHATS[p]}: the tokens and the list of who may write are gone from this machine. The app itself is still there: delete it on ${CHATS[p]}'s site if you don't want it any more.` : `${CHATS[p]} had no tokens here.`);
+    const plugins = p === "discord" && files.usesPlugin();
+    const had = files.dropCreds(p);
+    io.out(plugins ? "Discord: collab doesn't use the bot of Claude Code's Discord plugin any more, and the list of who may write is gone. The plugin keeps its bot and its token." : had ? `${CHATS[p]}: the tokens and the list of who may write are gone from this machine. The app itself is still there: delete it on ${CHATS[p]}'s site if you don't want it any more.` : `${CHATS[p]} had no tokens here.`);
   } else if (what === "stop") await stop(p, { all: flags.all === true }, io);
   else {
     const why = await runHost(p, { env: io.env });

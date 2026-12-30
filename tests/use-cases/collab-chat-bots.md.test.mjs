@@ -66,7 +66,7 @@ describe("Discord", () => {
     const out = await zoe.run("bot", "login", "discord");
     assert.match(out, /discord\.com\/developers\/applications/);
     assert.match(out, /signed in as collab-bot/);
-    assert.match(out, /The Discord bot is in beta: [^\n]*collab\.ai\/issues/);
+    assert.doesNotMatch(out, /beta/);
     assert.match(out, /May write to the agents: Zoe/);
     assert.ok(!out.includes(d.token), "the token isn't printed");
     assert.equal(d.flags & (1 << 19), 1 << 19, "the bot turned on reading messages itself");
@@ -87,7 +87,7 @@ describe("Discord", () => {
     await codex.join("--as", "codex-birch");
     const out = await claude.run("join", "--tool", "claude", "--discord");
     assert.match(out, /Discord: connected as collab-bot, in Test server\./);
-    assert.match(out, /The Discord bot is in beta/);
+    assert.doesNotMatch(out, /beta/);
     assert.match(out, /#ws-bots \(new\): what the agents write each other/);
     assert.match(out, /#ws-po \(new\): the product owner's channel\. You are the supervisor/);
     assert.match(out, /https:\/\/discord\.com\/channels\/900\/\d+/);
@@ -161,6 +161,35 @@ describe("Discord", () => {
     const inbox = await until("the answer", async () => { const t = await claude.run("inbox"); return /po-discord answers #\d+/.test(t) && t; });
     assert.match(inbox, /CSV, please\./);
     await claude.run("done", /#(\d+) po-discord answers/.exec(inbox)[1]);
+  });
+
+  test("7: Zoe asks something of their own instead of answering, and gets an answer", async () => {
+    await claude.run("send", "po-discord", "--subject", "Dark or light?", "--body", "Which one first?");
+    await until("the question", () => said(po, /Dark or light\?/, "claude-otter"));
+    d.say("ws-po", "And when is the export ready?");
+    const inbox = await until("it", async () => { const t = await claude.run("inbox"); return /when is the export ready/.test(t) && t; });
+    const [, n] = /#(\d+) po-discord answers/.exec(inbox);
+    assert.match(inbox, new RegExp(`done ${n} {3}\\(if it asks for something, answer: [^\\n]* reply ${n} --body-file FILE\\)`));
+    assert.match(await claude.run("reply", n, "--body", "The export is ready on Friday."), new RegExp(`Closed: #${n}`));
+    const a = await until("the answer", () => said(po, /ready on Friday/, "claude-otter"));
+    assert.deepEqual(a.users, ["42"], "it rings Zoe");
+    assert.doesNotMatch(await claude.run("inbox"), new RegExp(`#${n}\\b`));
+  });
+
+  test("7: claude-otter asks back about a question, hears, and answers: once, and nothing stays open", async () => {
+    const mine = async (re) => until(`${re}`, async () => { const t = await claude.run("inbox"); return re.test(t) && t; });
+    d.say("ws-po", "Please add an export.");
+    const n = /#(\d+) po-discord asks/.exec(await mine(/Please add an export/))[1];
+    await claude.run("reply", n, "--ask", "--body", "Which columns?");
+    await until("the question back", () => said(po, /Which columns\?/, "claude-otter"));
+    d.say("ws-po", "All of them.");
+    const heard = /#(\d+) po-discord answers/.exec(await mine(/All of them/))[1];
+    const out = await claude.run("reply", heard, "--body", "The export has all columns now.");
+    for (const x of [n, heard]) assert.match(out, new RegExp(`Closed: [^\n]*#${x}\\b`));
+    const a = await until("the answer", () => said(po, /has all columns now/, "claude-otter"));
+    assert.deepEqual(a.users, ["42"]);
+    assert.match(await claude.run("inbox"), /Nothing new/);
+    assert.doesNotMatch(await claude.run("who"), new RegExp(`#${n}\\b`));
   });
 
   test("8: !supervisor moves the channel, with a question nobody has picked up", async () => {

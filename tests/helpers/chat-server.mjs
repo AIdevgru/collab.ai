@@ -312,6 +312,8 @@ class FakeTeams {
   noGraph = false;
   tooNew = 0; // so many connects are refused, as in the minute after the app was made
   expiresIn = 3600;
+  replacing = new Set(); // the regions whose next socket takes the place of another
+  breaks = null; // the region whose next socket ends before it is ready, and the one before it too
   n = 1000;
 
   constructor(origin) {
@@ -358,7 +360,9 @@ class FakeTeams {
       if (path === "/client/negotiate") return auth === `Bearer socket-${area}` ? [200, { connectionId: "c", connectionToken: `ct-${area}`, availableTransports: [] }] : [401, null];
       if (auth !== "Bearer tok:https://api.botframework.com/.default") return [401, null];
       if (this.tooNew > 0) return this.tooNew--, [403, "Socket mode is not enabled for this bot"];
-      this.connects.push({ region: area, replaces: req.headers["x-ms-socket-replaces-connection-id"] ?? null });
+      const replaces = req.headers["x-ms-socket-replaces-connection-id"] ?? null;
+      this.connects.push({ region: area, replaces });
+      if (replaces) this.replacing.add(area);
       return [200, { url: `${this.origin}/${area}/client/?hub=bothub`, accessToken: `socket-${area}`, expiresIn: this.expiresIn, protocolVersion: 1 }];
     }
     if (area === "graph") {
@@ -411,7 +415,14 @@ class FakeTeams {
         if (!shaken) {
           shaken = true;
           ws.record({});
+          const old = this.sockets.get(area);
           this.sockets.set(area, ws);
+          if (old && this.replacing.delete(area)) old.record({ type: 1, target: "SocketClosing", arguments: [{ protocolVersion: 1, code: "Replaced", reconnect: false }] });
+          if (old && this.breaks === area) {
+            this.breaks = null;
+            old.close();
+            return ws.close();
+          }
           ws.record({ type: 1, target: "SocketReady", arguments: [{ protocolVersion: 1, connectionId: `conn-${area}-${this.connects.length}` }] });
         } else if (p.type === 3) this.replies.push(p.result);
       }

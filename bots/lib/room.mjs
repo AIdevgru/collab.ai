@@ -400,9 +400,10 @@ export class Room {
         continue;
       }
       // A mention rings the one who asked, or, when the supervisor asks, who wrote here last.
-      const ping = m.kind === "note" ? null : ask?.item.user ?? (m.kind === "ask" && which === "po" ? state.lastPo : null);
+      const said = ask?.item ?? state.posted[m.re]?.item;
+      const ping = m.kind === "note" ? null : said?.user ?? (m.kind === "ask" && which === "po" ? state.lastPo : null);
       const text = rules.mailText(m);
-      const p = await this.show(`mail ${m.n}`, which, text, { n: m.n, as: m.from, ping, people: await this.known(which, text), thread: ask?.item.thread ?? null });
+      const p = await this.show(`mail ${m.n}`, which, text, { n: m.n, as: m.from, ping, people: await this.known(which, text), thread: said?.thread ?? null });
       state.posted[m.n] = { which, id: p.id, thread: p.thread, kind: m.kind, subject: m.subject, from: m.from };
       if (which === "po" && m.kind === "ask") state.lastAsk = m.n;
       if (ask && m.kind === "answer") {
@@ -608,7 +609,7 @@ export class Room {
       if (!r) return true;
       this.view.mine = this.view.mine.filter((m) => m.n !== asked);
       if (!r.withdrawn) {
-        state.posted[r.n] = { which: "po", id: null }; // what an agent asks back about it belongs here
+        state.posted[r.n] = { which: "po", id: null, item: { user: item.user, thread: item.thread } }; // what an agent says about it belongs here
         this.drop(item);
         await this.mark(item, "sent");
         return true;

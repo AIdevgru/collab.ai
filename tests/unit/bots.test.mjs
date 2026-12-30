@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { chatServer, until } from "../helpers/chat-server.mjs";
@@ -14,7 +14,8 @@ const { Teams, plain, teamsText } = await import("../../bots/lib/teams.mjs");
 const { Discord, persona } = await import("../../bots/lib/discord.mjs");
 const { startHost, runHost } = await import("../../bots/lib/host.mjs");
 const { inbox, machine } = await import("../../bots/lib/core.mjs");
-const { openWindow } = await import("../../bots/lib/setup.mjs");
+const { canOpen, openWindow } = await import("../../bots/lib/setup.mjs");
+const { customApps, reason, runCli, wrongAccount } = await import("../../bots/lib/login.mjs");
 const { named, near, shown, sorted } = await import("../../bots/lib/channels.mjs");
 
 const T0 = "2026-12-29T10:00:00.000Z";
@@ -126,9 +127,10 @@ describe("rules: texts", () => {
     assert.equal(say("@\u03bcTorrent @\u00b5Torrent", [{ id: "1", name: "\u00b5Torrent" }]), "@\u03bcTorrent <1>");
     assert.equal(say("@\u0130lker and @ilker", [{ id: "1", name: "\u0130lker" }]), "<1> and <1>");
     const many = Array.from({ length: 260 }, (_, i) => ({ id: String(i), name: `zz ${"z".repeat(70)}${i}` }));
-    const t0 = Date.now();
+    const t0 = process.cpuUsage(); // not the clock: the machine may be busy with something else
     say("@zz ".repeat(16_000), many);
-    assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+    const ms = process.cpuUsage(t0).user / 1000;
+    assert.ok(ms < 4000, `${ms} ms`);
   });
 
   test("Teams: line breaks stay, tags are text", () => {
@@ -208,8 +210,22 @@ describe("files: tokens and who may write", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, ".env"), 'OTHER=1\nexport DISCORD_BOT_TOKEN="from.the.plugin"\n');
     const env = { CLAUDE_CONFIG_DIR: path.join(HOME, "claude-config") };
-    assert.equal(files.creds("discord", env).token, "from.the.plugin");
+    assert.equal(files.creds("discord", env), null, "a person chooses that one first");
+    assert.equal(files.pluginToken(env), "from.the.plugin");
+    files.usePlugin(env);
+    assert.equal(files.usesPlugin(), true);
+    assert.equal(files.creds("discord", {}).token, "from.the.plugin", "an agent without that CLAUDE_CONFIG_DIR finds it too");
     assert.match(files.creds("discord", env).from, /Claude Code's Discord plugin/);
+    renameSync(path.join(dir, ".env"), path.join(dir, "gone"));
+    assert.equal(files.creds("discord", env), null, "the plugin is gone");
+    renameSync(path.join(dir, "gone"), path.join(dir, ".env"));
+    files.dropCreds("discord");
+    files.saveRoom("discord", { key: "abcdef0123456789", rev: "1" });
+    assert.equal(files.creds("discord", env).token, "from.the.plugin", "a repo that was connected before anybody was asked stays so");
+    files.saveRoom("discord", { key: "abcdef0123456789", rev: "1", tokens: "DISCORD_BOT_TOKEN in the environment" });
+    assert.equal(files.creds("discord", env), null, "a repo with other tokens says nothing about the plugin");
+    files.dropRoom("discord", "abcdef0123456789");
+    assert.equal(files.creds("discord", env), null);
     files.saveCreds("discord", { token: "saved" });
     assert.equal(files.creds("discord", env).token, "saved");
     assert.equal(files.creds("discord", { ...env, DISCORD_BOT_TOKEN: "given" }).token, "given");
@@ -289,6 +305,54 @@ describe("files: tokens and who may write", () => {
 });
 
 describe("the login's questions", () => {
+  test("Teams: whoever may not add an app hears who can change that, before one is made", () => {
+    assert.equal(customApps({ tenant: true, user: true }), "");
+    assert.equal(customApps({ tenant: null, user: null }), "", "nobody knows: go on");
+    assert.equal(customApps(), "");
+    assert.match(customApps({ tenant: false, user: true }), /Nothing was made[^\n]*for everyone: Teams apps/);
+    assert.doesNotMatch(customApps({ tenant: false, user: true }), /for you/);
+    assert.match(customApps({ tenant: true, user: false }), /admin\.teams\.microsoft\.com, for you: Users/);
+  });
+
+  test("Microsoft's command line is found where node's folder isn't on the PATH", () => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
+    assert.match(runCli("node --version", { capture: true, env: { ...env, Path: HOME } }), /^v\d+/);
+    assert.match(runCli("node --version", { capture: true, env }), /^v\d+/);
+  });
+
+  test("Microsoft's command line fails: what it says about it is passed on, and nothing else of what it printed", () => {
+    const f = path.join(HOME, "fails.mjs");
+    writeFileSync(f, 'console.log(JSON.stringify({ ok: false, secret: "s3cret", error: { code: "AUTH_TOKEN_FAILED", message: "Failed to get TDP token.", suggestion: "Try again." } }, null, 2)); process.exit(1);');
+    assert.throws(() => runCli(`node "${f}"`, { capture: true }), (e) => /this did not work: node [^\n]*\nMicrosoft's Teams CLI says: Failed to get TDP token\. Try again\.$/.test(e.message) && !e.message.includes("s3cret") && e.brief === "Microsoft's Teams CLI failed, and says: Failed to get TDP token. Try again.");
+    writeFileSync(f, 'console.log(JSON.stringify({ error: { message: "zoe@example.com may not. Key " + "k".repeat(50) } })); process.exit(1);');
+    assert.throws(() => runCli(`node "${f}"`, { capture: true }), (e) => e.brief === "Microsoft's Teams CLI failed, and says: (an account) may not. Key …");
+    writeFileSync(f, 'console.log("CLIENT_SECRET=s3cret"); process.exit(1);');
+    assert.throws(() => runCli(`node "${f}"`, { capture: true }), (e) => !e.message.includes("s3cret"));
+  });
+
+  test("a sign-in that fails: what Microsoft says reaches the agent, without the account and without keys", async () => {
+    const f = path.join(HOME, "login.mjs");
+    writeFileSync(f, 'console.error("\\x1b[31minvalid_grant: AADSTS53003: Access has been blocked for zoe@example.com.\\x1b[39m"); process.exit(1);');
+    await assert.rejects(runCli(`node "${f}"`, { hear: true }), (e) => e.brief === "Microsoft's Teams CLI failed, and says: invalid_grant: AADSTS53003: Access has been blocked for (an account)");
+    writeFileSync(f, "");
+    assert.equal(await runCli(`node "${f}"`, { hear: true }), "");
+    assert.equal(reason(`npm warn x\nfirst\r\n\na\nb\n${"k".repeat(60)} c\n`), "a b … c");
+  });
+
+  test("nobody is asked who clicks where no window can open", () => {
+    assert.equal(canOpen({ env: {}, os: "win32" }), true);
+    assert.equal(canOpen({ env: {}, os: "darwin" }), true);
+    for (const env of [{ CI: "1" }, { SSH_TTY: "/dev/pts/1" }, { COLLAB_NO_WINDOW: "1" }]) assert.equal(canOpen({ env, os: "win32" }), false);
+    assert.equal(canOpen({ env: { PATH: HOME }, os: "linux" }), false, "no screen");
+    assert.equal(canOpen({ env: { DISPLAY: ":0", PATH: path.join(HOME, "no-such") }, os: "linux" }), false, "no terminal");
+  });
+
+  test("Teams: an account that can't make apps is noticed", () => {
+    assert.match(wrongAccount({ loggedIn: true, tenantId: "9188040d-6c67-4c5b-b112-36a304b66dad", tdp: { connected: false } }), /personal Microsoft account/);
+    assert.match(wrongAccount({ loggedIn: true, tenantId: "t", tdp: { connected: false } }), /no access to making Teams apps/);
+    for (const ok of [null, { loggedIn: true, tenantId: "t" }, { loggedIn: true, tenantId: "t", tdp: { connected: true } }]) assert.equal(wrongAccount(ok), "");
+  });
+
   test("a line is read without being shown; input that ends is an answer or a stop, never silence", async () => {
     const { PassThrough } = await import("node:stream");
     const { askSecret } = await import("../../bots/lib/login.mjs");

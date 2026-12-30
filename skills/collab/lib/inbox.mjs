@@ -326,14 +326,20 @@ export function send(files, { from, epoch, now, to, kind, subject, body, branch,
 
 const find = (d, n) => d.st.messages.find((m) => m.n === n);
 
+// An answer that came through a chat bot. People write what they like: when an agent has asked there,
+// the next line may be the answer, or a question of their own. So the agent may simply reply to it.
+const fromChat = (st, m) => m.kind === "answer" && Boolean(st?.agents.get(m.from)?.bot);
+
 // Answers a message (closing it, and the answers of its thread that led here and were read), or with
 // ask asks something back: an ask then stays open, because it still needs its answer.
 export function reply(files, { from, epoch, now, n, body, ask = false, again = false, subject, branch, head }) {
   const d = new Draft(files, { by: from, now });
   d.me(epoch);
-  const m = boxOf(d.st, from).find((x) => x.n === n);
-  if (!m) fail(EXIT.PRECONDITION, `#${n} is not in your inbox. collab inbox lists what is; to write something new: collab send NAME`);
-  if (m.kind !== "ask" && !ask) fail(EXIT.PRECONDITION, `#${n} is ${m.kind === "answer" ? "an answer" : `a ${m.kind}`}: it needs no reply. When it was dealt with: collab done ${n}. To ask something more: collab reply ${n} --ask`);
+  const named = boxOf(d.st, from).find((x) => x.n === n);
+  if (!named) fail(EXIT.PRECONDITION, `#${n} is not in your inbox. collab inbox lists what is; to write something new: collab send NAME`);
+  // The agent asked back about an ask, and heard: what it says now is the answer to that ask.
+  const m = (!ask && fromChat(d.st, named) && boxOf(d.st, from).find((x) => x.kind === "ask" && x.from === named.from && x.thread === named.thread)) || named;
+  if (m.kind !== "ask" && !ask && !fromChat(d.st, m)) fail(EXIT.PRECONDITION, `#${n} is ${m.kind === "answer" ? "an answer" : `a ${m.kind}`}: it needs no reply. When it was dealt with: collab done ${n}. To ask something more: collab reply ${n} --ask`);
   if (!d.st.agents.has(m.from)) fail(EXIT.PRECONDITION, `${m.from} is not here any more, so nobody would read the reply. Tell your user, then: collab done ${n} --drop`);
   if (ask && m.hop >= MAX_THREAD) fail(EXIT.PRECONDITION, `this thread has ${m.hop} messages already. Ask your user how to go on, instead of ${m.from}.`);
   if (ask && !again) {
@@ -342,7 +348,7 @@ export function reply(files, { from, epoch, now, n, body, ask = false, again = f
   }
   const kind = ask ? "ask" : "answer";
   const num = d.send(m.from, { kind, re: m.n, thread: m.thread, hop: m.hop + 1, subject: subject ?? `Re: ${m.subject.replace(/^Re: /, "")}`, body, branch, head });
-  const closed = boxOf(d.st, from).filter((x) => (x === m ? !ask || m.kind !== "ask" : x.thread === m.thread && x.kind === "answer" && x.box === "open"));
+  const closed = boxOf(d.st, from).filter((x) => x === named && x !== m || (x === m ? !ask || m.kind !== "ask" : x.thread === m.thread && x.kind === "answer" && x.box === "open"));
   for (const x of closed) d.drop(x);
   const closedSet = new Set(closed);
   const open = boxOf(d.st, from).filter((x) => x.box === "open" && !closedSet.has(x)).length;
@@ -598,7 +604,7 @@ export function renderMessage(m, { st = null, cmd = "collab", long = false } = {
   if (long) out.push(`   It is too long to show here. Read it before you act on it: ${cmd} show ${m.n}`);
   else for (const l of clean(m.body).split("\n")) out.push(`   | ${l}`);
   if (m.kind === "ask") out.push(`   When done, or if you won't do it: ${cmd} reply ${m.n} --body-file FILE [--branch B]   (or --body "one line")`);
-  else if (m.kind === "answer") out.push(`   Once you've dealt with it: ${cmd} done ${m.n}`);
+  else if (m.kind === "answer") out.push(`   Once you've dealt with it: ${cmd} done ${m.n}${fromChat(st, m) ? `   (if it asks for something, answer: ${cmd} reply ${m.n} --body-file FILE)` : ""}`);
   return out.join("\n");
 }
 

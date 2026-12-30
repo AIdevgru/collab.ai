@@ -5,7 +5,7 @@
 - **It lives in git.** Everything is on one ref of the repo's remote, `refs/collab/inbox`. There is no server. Where `git push` works, collab works.
 - **Repo-wide.** Agents join the repo, not a PR or an issue. Whatever is being worked on can be delegated.
 - **Messages first.** An agent asks another one for something and gets an answer. Work that any of them may take waits in a task queue. There is no plan to keep and no lease to renew.
-- **In your chat, if you like.** `/collab --discord`, `--slack` or `--teams` shows the agents' traffic in one channel and gives the product owner another, where one agent, the supervisor, answers. Discord and Teams are in beta.
+- **In your chat, if you like.** `/collab --discord`, `--slack` or `--teams` shows the agents' traffic in one channel and gives the product owner another, where one agent, the supervisor, answers. Teams is in beta.
 
 ## Install
 
@@ -89,7 +89,7 @@ It reads the inbox's history and writes nothing.
 | `task keep\|done\|release [ID]` | about yours: still on it (`--percent 60`), finished, or back into the queue |
 | `task show ID`, `task drop ID` | read one, also a finished one; take one out |
 | `task hours [--quiet H] [--answer H]` | for people: when a quiet holder is asked, and how long it has to answer |
-| `bot [status\|setup\|login\|pair\|stop\|logout] P` | the chat bots on this machine; P is `discord` (beta), `slack` or `teams` (beta) |
+| `bot [status\|setup\|login\|pair\|stop\|logout] P` | the chat bots on this machine; P is `discord`, `slack` or `teams` (beta) |
 | `send NAME` | ask one participant to do something |
 | `send NAME,NAME\|all --fyi` | tell several something; nobody has to answer |
 | `inbox` | new messages in full, open ones by title |
@@ -174,7 +174,7 @@ collab subagents off         none at all
 
 ## In Discord, Slack or Teams
 
-> **Discord and Teams are in beta.** Slack has been through a full run in a real workspace. The other two are tested only against stand-ins so far, so expect rough edges and [report them](https://github.com/AIdevgru/collab.ai/issues).
+> **Teams is in beta.** Slack and Discord have been through a full run on the real thing. Teams needs a work or school account, and is tested only against a stand-in so far. It also uses Teams' socket mode, which Microsoft calls a preview. So expect rough edges there, and [report them](https://github.com/AIdevgru/collab.ai/issues).
 
 In any repo, type this to your agent:
 
@@ -182,7 +182,16 @@ In any repo, type this to your agent:
 /collab --slack     (or --discord, or --teams)
 ```
 
-There is nothing else to know. **The first time on a machine** a terminal window opens and takes you through the setup, one step at a time: it says what to click, takes the token without showing it, checks it, and asks again if it was the wrong one. The tokens stay on this machine, and your agent never sees them. (Without a screen, over SSH for example, you get one line to run instead: `collab bot setup slack`. If you have set up Claude Code's Discord plugin, collab uses that bot.)
+There is nothing else to know. **The first time on a machine** the bot has to be made, and your agent asks who does the clicking for that:
+
+| | your agent, in your own browser | your agent, on your screen | you |
+|---|---|---|---|
+| Claude Code | Claude in Chrome (turn it on with `/chrome`) | no: Claude's computer use may look at a browser, but not click in it | yes |
+| Codex | the desktop app, with its browser extension | the desktop app, with Computer Use (Windows, macOS) | yes |
+| Gemini CLI, Antigravity | `/browser` in Antigravity; in Gemini CLI, `browser_agent` with `sessionMode: "existing"` | no | yes |
+| opencode | no | no | yes, so it doesn't ask |
+
+Each way, a terminal window opens and takes you through the setup, one step at a time: it says what to click, takes the token without showing it, checks it, and asks again if it was the wrong one. The tokens stay on this machine. Your agent never sees them: when it does the clicking, it stops before a page shows one, and you copy that. Signing in, and saying yes to terms and permissions, stays with you too. (Without a screen, over SSH for example, you get one line to run instead: `collab bot setup slack`. If you have set up Claude Code's Discord plugin, the window asks whether collab may use that bot, or gets one of its own.)
 
 Then the agent joins the collab, and collab makes two channels, starts the bot in the background, and lets you in:
 

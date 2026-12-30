@@ -317,6 +317,7 @@ export class Teams {
       const [arg] = p.arguments ?? [];
       if (p.target === "SocketReady") ready(field(arg, "connectionId") ?? "");
       else if (p.target === "SocketClosing") {
+        if (field(arg, "code") === "Replaced") return; // by the next one, which this program opened: no reason to stay away
         this.log(`Teams (${region}): the service closes the socket: ${field(arg, "code")}`);
         if (field(arg, "code") === "SocketModeDisabled") off = "socket mode is turned off for the app";
         else if (field(arg, "reconnect") === false) off = `the service closed the connection for good (${field(arg, "code")})`;

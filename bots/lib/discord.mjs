@@ -44,10 +44,11 @@ export class Discord {
     return (this.#app ??= await this.#call("who the bot is", "GET", "/applications/@me"));
   }
 
-  async verify() {
+  // look: change nothing.
+  async verify({ look = false } = {}) {
     const app = await this.#me();
     let note = "";
-    if (!(app.flags & (CONTENT | CONTENT_LIMITED))) {
+    if (!look && !(app.flags & (CONTENT | CONTENT_LIMITED))) {
       try {
         await this.#call("let the bot read messages", "PATCH", "/applications/@me", { json: { flags: (app.flags ?? 0) | CONTENT_LIMITED } });
       } catch (e) {

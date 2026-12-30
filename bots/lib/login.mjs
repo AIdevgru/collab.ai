@@ -1,9 +1,10 @@
 // collab bot login: the one thing a person does, once per platform. It says where to click, takes
 // the tokens, checks them, and keeps them on this machine.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import path from "node:path";
 import { createInterface } from "node:readline";
-import { CHATS, EXIT, betaNote, command, fail } from "./core.mjs";
+import { CHATS, CollabError, EXIT, betaNote, command, fail, inbox } from "./core.mjs";
 import { adapter } from "./adapters.mjs";
 import * as files from "./files.mjs";
 import { ChatError, sleep } from "./net.mjs";
@@ -90,6 +91,22 @@ const APPS = "https://api.slack.com/apps";
 // Slack's own word for what is wrong with a token, for somebody who just pasted it.
 const refusal = (e, what) => (e.fatal ? new ChatError(`Slack doesn't take that token (${e.code}). Copy ${what} again.`) : e);
 
+const PERSONAL = "9188040d-6c67-4c5b-b112-36a304b66dad"; // the tenant of all personal Microsoft accounts
+// What is wrong with the account that signed in, or "". Microsoft lets any account in, and fails later.
+export const wrongAccount = (st) => (st?.tenantId === PERSONAL ? "That is a personal Microsoft account. Teams takes bots only from a work or school one."
+  : st?.loggedIn && st.tdp?.connected === false ? "Microsoft gives that account no access to making Teams apps. It needs a work or school account that has Teams." : "");
+
+// Why this account can't add the app to a team, or "": it can, or nobody knows. Asked before the app is
+// made, because it would be of no use. tenant, user: may the organization's people, and this one?
+export function customApps({ tenant = null, user = null } = {}) {
+  if (tenant !== false && user !== false) return "";
+  const where = [
+    tenant === false && "for everyone: Teams apps > Manage apps > Org-wide app settings > Custom apps, and turn on that people can use them",
+    user === false && "for you: Users > Manage users > (you) > Policies > App setup policy, with Upload custom apps turned on",
+  ].filter(Boolean);
+  return `your organization doesn't let you add an app of your own to Teams, and the bot is one. Nothing was made. Whoever manages Teams there can allow it at https://admin.teams.microsoft.com, ${where.join("; and ")}. It can take a day until it counts. Then start this again`;
+}
+
 const STEPS = {
   async discord(io) {
     io.out([
@@ -133,11 +150,13 @@ const STEPS = {
       ],
       check: (v) => slack(v).checkBot().catch((e) => { throw refusal(e, "the Bot User OAuth Token"); }),
     });
+    const page = found.app ? `${APPS}/${found.app}/general` : null;
+    io.stage?.("socket", { link: page ?? APPS });
     io.out([
       `Good: that is the bot ${found.user} in ${found.team}.`,
       "",
       "Step 3 of 3: the token for its connection.",
-      `  Open ${found.app ? `${APPS}/${found.app}/general` : `the same app, at ${APPS}, and its Basic Information page`}`,
+      `  Open ${page ?? `the same app, at ${APPS}, and its Basic Information page`}`,
       "  Under App-Level Tokens, press Generate Token and Scopes. Type any name, press Add Scope, choose connections:write, and press Generate.",
       "  Then copy the token. It starts with xapp-.",
       "",
@@ -161,17 +180,39 @@ const STEPS = {
       "Microsoft's Teams CLI makes the app (npx downloads it from npm): it opens a browser to sign you in.",
       "The bot uses Teams' socket mode, which Microsoft calls a preview: no public address and no Azure subscription.",
     ].join("\n"));
-    io.run(`${cli} login`);
-    const text = io.run(`${cli} app create --name collab --teams-managed --messaging-mode socket --json`, { capture: true });
-    let r = null;
-    try {
-      r = JSON.parse(text.slice(text.indexOf("{")));
-    } catch {
-      // said below
+    // The browser takes the account it is signed in with, without a question. A code asks which one.
+    let code = false;
+    const signIn = async () => {
+      for (let left = 3; ; left--) {
+        try {
+          return await io.run(`${cli} login${code ? " --device-code" : ""}`, { hear: true });
+        } catch (e) {
+          if (left <= 0 || !e.brief) throw e;
+          io.stage?.("tokens", { trouble: inbox.line1(e.brief, 400) });
+          io.out("\nThat sign-in did not go through. What Microsoft says about it is above. A code is good for 15 minutes, and some organizations don't allow codes: then sign in with the browser. The browser may take the account it knows without asking. If that is the wrong one, sign out of it first, at https://account.microsoft.com.");
+          code = !/^b/i.test(String(await io.askLine("Press Enter to try with a new code. To sign in with the browser, type b and press Enter: ")).trim());
+        }
+      }
+    };
+    let st;
+    for (let left = 2; ; left--) {
+      await signIn();
+      st = json(io.run(`${cli} status --json`, { capture: true }));
+      const wrong = wrongAccount(st);
+      const no = wrong ? "" : customApps(st?.tdp?.sideloading);
+      if (!wrong && !no) break;
+      if (!left) fail(EXIT.PRECONDITION, no || `${wrong} Nothing was made. Start this again when you have one.`);
+      io.out(`\n${wrong || no}`);
+      if (no && !/^a/i.test(String(await io.askLine("\nHave another account that may? Type a and press Enter. To stop here, press Enter alone: ")).trim())) fail(EXIT.PRECONDITION, no);
+      io.out('Sign in again: the next step shows a code and a page to enter it on. Choose "Use another account" there.');
+      if (wrong) await io.askLine("Press Enter to go on. ");
+      io.run(`${cli} logout`);
+      code = true;
     }
+    const r = json(io.run(`${cli} app create --name collab --teams-managed --messaging-mode socket --json`, { capture: true }));
     const { CLIENT_ID: id, CLIENT_SECRET: secret, TENANT_ID: tenant } = r?.credentials ?? {};
-    if (!id || !secret || !tenant || !/^[\w-]{8,64}$/.test(r.teamsAppId ?? "")) fail(EXIT.ENV, `the Teams CLI did not make an app collab can use. See what it says with: npx -y ${TEAMS_CLI} app create --name collab --teams-managed --messaging-mode socket`);
-    if (r.socketMode === false) fail(EXIT.ENV, `the app was made, but Teams did not turn on socket mode for it (${r.socketModeError ?? "no reason given"}). Try: ${cli} app update ${r.teamsAppId} --messaging-mode socket`);
+    if (!id || !secret || !tenant || !/^[\w-]{8,64}$/.test(r.teamsAppId ?? "")) failBoth(`the Teams CLI did not make an app collab can use. See what it says with: npx -y ${TEAMS_CLI} app create --name collab --teams-managed --messaging-mode socket`, "Microsoft's Teams CLI did not make an app that collab can use");
+    if (r.socketMode === false) failBoth(`the app was made, but Teams did not turn on socket mode for it (${r.socketModeError ?? "no reason given"}). Try: ${cli} app update ${r.teamsAppId} --messaging-mode socket`, `the app was made, but Teams did not turn on socket mode for it (${inbox.line1(String(r.socketModeError ?? "no reason given"), 200)}). The window shows how to try that again`);
     const creds = { id, secret, tenant, appId: r.teamsAppId, installLink: r.installLink ?? null };
     files.saveCreds("teams", creds); // the secret is shown only once: keep it, whatever fails next
     io.run(`${cli} app rsc set ${r.teamsAppId} --permissions ${RSC.join(",")}`);
@@ -180,11 +221,56 @@ const STEPS = {
 };
 
 // The Teams CLI in this terminal. The commands are fixed texts, but for the app's id, which was
-// checked above.
-export function runCli(command, { capture = false } = {}) {
-  const r = spawnSync(command, { shell: true, stdio: ["inherit", capture ? "pipe" : "inherit", "inherit"], encoding: "utf8", windowsHide: true });
-  if (r.status !== 0) fail(EXIT.ENV, `this did not work: ${command}`);
+// checked above. npx is beside the node that runs this, and a window that an agent opened may not have
+// that folder on its PATH.
+// What a person reads may name a command to try. An agent hears only brief: such a command prints the
+// app's secret, and what an agent runs is kept in its conversation.
+const failBoth = (message, brief) => { throw Object.assign(new CollabError(EXIT.ENV, message), { brief: tidy(brief) }); };
+// Without addresses, and without anything that looks like a key.
+const tidy = (s) => s.replace(/[^\s"'<>()]+@[^\s"'<>()]+/g, "(an account)").replace(/[\w~+/=-]{40,}/g, "…");
+// hear: for the sign-in, which prints no secret. The person sees all of it as it comes, and what it says
+// when it fails is kept for the agent. That one is a promise.
+export function runCli(command, { capture = false, hear = false, env = process.env } = {}) {
+  const name = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  const o = { shell: true, stdio: ["inherit", capture ? "pipe" : "inherit", hear ? "pipe" : "inherit"], windowsHide: true, env: { ...env, [name]: [path.dirname(process.execPath), env[name]].filter(Boolean).join(path.delimiter) } };
+  if (hear) return listen(command, o);
+  const r = spawnSync(command, { ...o, encoding: "utf8" });
+  if (r.status !== 0) {
+    // With --json it says there what is wrong, where nobody sees it.
+    const e = json(r.stdout)?.error;
+    didNotWork(command, typeof e?.message === "string" ? inbox.line1(`${e.message}${typeof e.suggestion === "string" ? ` ${e.suggestion}` : ""}`, 400) : "");
+  }
   return r.stdout ?? "";
+}
+async function listen(command, o) {
+  let said = "";
+  const status = await new Promise((resolve) => {
+    const child = spawn(command, o);
+    child.stderr.on("data", (d) => {
+      process.stderr.write(d);
+      said = (said + d).slice(-8000);
+    });
+    child.on("error", () => resolve(null));
+    child.on("close", resolve);
+  });
+  if (status !== 0) didNotWork(command, reason(said));
+  return "";
+}
+// The last lines of what a command said, without colors.
+export function reason(said) {
+  const lines = said.replace(/\x1b\[[\d;?]*[a-zA-Z]/g, "").split(/[\r\n]+/).map((l) => l.trim()).filter((l) => l && !/^npm (warn|notice)/i.test(l));
+  return inbox.line1(tidy(lines.slice(-3).join(" ")), 300);
+}
+function didNotWork(command, why) {
+  failBoth(`this did not work: ${command}${why ? `\nMicrosoft's Teams CLI says: ${why}` : ""}`, `Microsoft's Teams CLI failed${why ? `, and says: ${why}` : ""}`);
+}
+// The JSON in what a command printed, or null.
+function json(text) {
+  try {
+    return JSON.parse(text.slice(text.indexOf("{")));
+  } catch {
+    return null;
+  }
 }
 
 // Waits until the app is added to a team: Teams says so once, over the bot's own connection. A bot
@@ -243,6 +329,7 @@ export async function login(platform, io, { waitMs = 10 * 60_000, guided = false
   io.out(`${CHATS[platform]}: signed in as ${who.account}. The tokens are in ${files.dir(platform)}, for you only.`);
   if (who.note) io.out(who.note);
   if (platform === "teams") {
+    io.stage?.("place", { link: given.installLink ?? null });
     io.out(`Now add it to a team: open ${given.installLink ?? "the app in Teams"} and choose Add to a team. Waiting for that (Ctrl+C stops; you can do it later) ...`);
     const place = await waitForTeam(chat, io, { waitMs });
     io.out(place ? `Added to ${place.name ?? "the team"}.` : "Not added to a team yet. Do that, then run collab bot login teams --wait");
