@@ -43,12 +43,14 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
        [--bots-channel C] [--po-channel C]       for everyone in the collab. --channel NAME talks in
                                                  another one, and --channel alone lists them; the last
                                                  two make a channel that isn't there
+       [--setup browser|computer|manual]         who clicks on the chat's pages when the bot has to be
+                                                 set up first: your agent, if its tool can, or you
   collab join --subagents N                      join, and set how many subagents may work at once
   collab subagents [N|off]                       show or set that number for the agents on this
                                                  machine (${SUBAGENTS} unless you change it)
   collab bot setup P                             everything only a person can do for that, step by
                                                  step; P is discord, slack or teams
-  collab bot [status|login|pair|stop|logout] P   the chat bots (Discord and Teams are in beta)
+  collab bot [status|login|pair|stop|logout] P   the chat bots (Teams is in beta)
   collab send NAME --body TEXT | --body-file F   ask one participant to do something
        [--subject S] [--again]                   (F can be - for stdin)
   collab send NAME,NAME|all --fyi ...            tell several something; nobody has to answer
@@ -336,7 +338,7 @@ const COMMANDS = {
       if (on.length > 1) fail(EXIT.PRECONDITION, `--channel for which chat? This repo is in ${on.map((p) => inbox.CHATS[p]).join(" and ")}. Add ${on.map((p) => `--${p}`).join(" or ")}.`);
       chats.push(...on);
     }
-    if (!chats.length) for (const f of ["supervisor", "server", "channel", "bots-channel", "po-channel"]) if (flags[f] !== undefined) fail(EXIT.PRECONDITION, `--${f} goes with --discord, --slack or --teams`);
+    if (!chats.length) for (const f of ["supervisor", "server", "channel", "bots-channel", "po-channel", "setup"]) if (flags[f] !== undefined) fail(EXIT.PRECONDITION, `--${f} goes with --discord, --slack or --teams`);
     const tool = toolOf(io, flags);
     const helpers = flags.subagents === undefined ? null : subagentCount(flags.subagents);
     needFullAccess(ctx);

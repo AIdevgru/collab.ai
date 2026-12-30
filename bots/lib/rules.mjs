@@ -19,6 +19,14 @@ export function channelNames(repo, top, { bots, po } = {}) {
 
 export const botName = (platform) => `po-${platform}`;
 
+// Which of two messages came first: below 0, a. Their ids grow with time. Discord's have 19 digits, more
+// than a number holds, so as numbers two of the same millisecond would be the same.
+export function order(a, b) {
+  if (![a, b].every((x) => /^\d+$/.test(x))) return Number(a) - Number(b);
+  const d = BigInt(a) - BigInt(b);
+  return d < 0n ? -1 : d > 0n ? 1 : 0;
+}
+
 // ---------------------------------------------------------------------------
 // What a person wrote
 

@@ -5,8 +5,10 @@
 //   access.json              { allow: { <user id>: name }, dropped: [<user id>], pair: { code, until, tries } }
 //   places.json              Teams: the teams the app was added to
 //   setup.json               the guided setup that runs in a person's terminal, or the last one that did:
-//                            { token, pid, stage, at, ready, over, told }. ready: the tokens work.
-//                            told: an agent has heard that it was closed before that
+//                            { token, pid, stage, at, ready, over, failed, told }. ready: the tokens
+//                            work. failed: why it ended before that by itself. told: an agent has
+//                            heard that it ended before that
+//   told.json                { at }: the stage of that setup whose steps an agent has been told
 //   bot.json                 the one bot process of this platform: { token, pid, version, at }
 //   log                      what the bot process did
 //   rooms/<repo key>.json        one repo's connection, written by the command line: { rev, key, name,
@@ -62,26 +64,33 @@ export const TOKENS = {
 export function creds(p, env = process.env) {
   const vars = TOKENS[p];
   const given = Object.entries(vars).map(([k, v]) => [k, String(env[v] ?? "").trim()]);
-  if (given.every(([, v]) => v)) return { ...Object.fromEntries(given), from: `${Object.values(vars).join(", ")} in the environment` };
+  if (given.every(([, v]) => v)) return { ...Object.fromEntries(given), fromEnv: true, from: `${Object.values(vars).join(", ")} in the environment` };
   const saved = readJson(file(p, "creds.json"));
   if (saved && Object.keys(vars).every((k) => typeof saved[k] === "string" && saved[k])) return { ...saved, from: "collab bot login" };
-  if (p === "discord") {
-    const token = claudeDiscordToken(env);
-    if (token) return { token, from: "Claude Code's Discord plugin (~/.claude/channels/discord/.env)" };
+  // The plugin's bot, once a person chose it. Before 0.11.0 nobody was asked, and a room didn't say whose
+  // tokens it was made with: a machine that has such a one goes on as before.
+  if (p === "discord" && (saved?.plugin || rooms(p).some((r) => !r.tokens))) {
+    const token = pluginToken(env, typeof saved?.plugin === "string" ? saved.plugin : undefined);
+    if (token) return { token, plugins: true, from: "Claude Code's Discord plugin (~/.claude/channels/discord/.env)" };
   }
   return null;
 }
 
-// Whoever set up Claude Code's Discord plugin has a bot already.
-function claudeDiscordToken(env) {
+// Whoever set up Claude Code's Discord plugin has a bot already. It may be in a server with other
+// people, so collab uses it only when a person says so (setup.mjs).
+const pluginFile = (env) => path.join(env.CLAUDE_CONFIG_DIR || path.join(homedir(), ".claude"), "channels", "discord", ".env");
+export function pluginToken(env = process.env, f = pluginFile(env)) {
   try {
-    const text = readFileSync(path.join(env.CLAUDE_CONFIG_DIR || path.join(homedir(), ".claude"), "channels", "discord", ".env"), "utf8");
+    const text = readFileSync(f, "utf8");
     return /^\s*(?:export\s+)?DISCORD_BOT_TOKEN\s*=\s*["']?([^\s"'#]+)/m.exec(text)?.[1] ?? null;
   } catch {
     return null;
   }
 }
 
+// Every agent on this machine finds it then, also one that knows no CLAUDE_CONFIG_DIR.
+export const usePlugin = (env = process.env) => saveCreds("discord", { plugin: path.resolve(pluginFile(env)) });
+export const usesPlugin = () => Boolean(readJson(file("discord", "creds.json"))?.plugin);
 export const saveCreds = (p, data) => writePrivate(file(p, "creds.json"), data);
 export const dropCreds = (p) => {
   const had = existsSync(file(p, "creds.json"));
@@ -189,6 +198,9 @@ export function closedGuide(p) {
   writePrivate(file(p, "setup.json"), { ...g, told: true });
   return true;
 }
+// The stage whose steps an agent has been told: it is told once, and waits after that.
+export const told = (p) => readJson(file(p, "told.json"))?.at ?? null;
+export const setTold = (p, at) => writePrivate(file(p, "told.json"), { at });
 export const takeGuide = (p) => withLock(file(p, "setup.lock"), () => {
   if (guide(p)) return null;
   const token = randomBytes(8).toString("hex");
@@ -198,7 +210,7 @@ export const takeGuide = (p) => withLock(file(p, "setup.lock"), () => {
     writePrivate(file(p, "setup.json"), { token, pid: process.pid, stage: name, at: Date.now(), ready, ...more });
   };
   stage("start");
-  return { stage, free: () => { if (loadGuide(p)?.token === token) stage("over", { over: true }); } };
+  return { token, stage, free: (failed = null) => { if (loadGuide(p)?.token === token) stage("over", { over: true, ...(failed ? { failed } : {}) }); } };
 }, { waitMs: 3000, staleMs: 10_000 }) ?? null;
 
 // ---------------------------------------------------------------------------

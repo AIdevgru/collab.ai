@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { CHATS, EXIT, command, fail, machine } from "./core.mjs";
+import { CHATS, EXIT, command, fail, inbox, machine } from "./core.mjs";
 import { adapter } from "./adapters.mjs";
 import * as files from "./files.mjs";
 import { awaitTeam, howToPair, login } from "./login.mjs";
@@ -26,29 +26,75 @@ async function until(look, io, every = 1000) {
   }
 }
 
+// Claude Code's Discord plugin has a bot of its own, which collab can use too. That is for a person to
+// say, because collab makes channels where its bot is, and other people may be there. True: use it.
+async function pluginsBot(io) {
+  const token = files.pluginToken(io.env);
+  if (!token) return false;
+  const chat = (io.makeChat ?? adapter)("discord", { token }, { env: io.env, log: () => {} });
+  let who, all;
+  try {
+    [who, all] = [await chat.verify({ look: true }), await chat.servers()];
+  } catch (e) {
+    if (e.fatal) return false; // that token is no good any more
+    throw e;
+  }
+  io.out([
+    `Claude Code's Discord plugin has a bot on this machine already: ${who.account}, in ${all.map((s) => s.name).join(", ") || "no server yet"}.`,
+    "Which bot shall collab use?",
+    "  1  A new one, for collab alone. You choose the server it goes to. (Recommended)",
+    "  2  The plugin's. Nothing more to set up, and collab makes its channels in that server.",
+    "",
+  ].join("\n"));
+  for (;;) {
+    const v = String(await io.askLine("1 or 2 (Enter: 1): ")).trim();
+    if (v === "2") {
+      files.usePlugin(io.env);
+      return true;
+    }
+    if (v === "" || v === "1") {
+      io.out("");
+      return false;
+    }
+    io.out("Type 1 or 2.");
+  }
+}
+
+// Tokens in the environment go before saved ones, so new ones would change nothing.
+export function envTokens(creds, e) {
+  if (creds?.fromEnv) fail(EXIT.PRECONDITION, `${e.message}. It comes from ${creds.from}, which goes before what is saved here: take it out there or put a good one in, and start your agent or terminal again`);
+}
+
 // The tokens, and the bot in a server or team. stage: hears how far it is.
-export async function prepare(p, io, stage = () => {}) {
+export async function prepare(p, over, stage = () => {}) {
+  const io = { ...over, stage };
   const make = () => (io.makeChat ?? adapter)(p, files.creds(p, io.env), { env: io.env, log: () => {} });
-  let chat = files.creds(p, io.env) ? make() : null;
+  const creds = files.creds(p, io.env);
+  let chat = creds ? make() : null;
   if (chat) {
     try {
       await chat.verify();
     } catch (e) {
       if (!e.fatal) throw e;
+      envTokens(creds, e);
       io.out(`${e.message}\n`); // the tokens were taken back: new ones
       chat = null;
     }
   }
   if (!chat) {
-    stage("tokens");
-    await login(p, io, { guided: true });
+    const theirs = p === "discord" && (await pluginsBot(io));
+    if (!theirs) {
+      stage("tokens");
+      await login(p, io, { guided: true });
+    }
     chat = make();
   }
   if ((await chat.servers()).length) return;
-  stage("place");
+  const link = await chat.addLink();
+  stage("place", { link });
   if (p === "teams") await awaitTeam(io, { guided: true });
   else {
-    io.out(`\nNow add the bot to your server. Open this link, pick the server, and press Authorize:\n  ${await chat.addLink()}\nWaiting for that ...`);
+    io.out(`\nNow add the bot to your server. Open this link, pick the server, and press Authorize:\n  ${link}\nWaiting for that ...`);
     await until(async () => (await chat.servers()).length, io, 3000);
   }
   const [place] = await chat.servers();
@@ -74,6 +120,7 @@ export async function letIn(p, room, io) {
 export async function setup(p, { key = null }, io) {
   const mine = files.takeGuide(p);
   if (!mine) fail(EXIT.PRECONDITION, `the setup of ${CHATS[p]} runs already, in another window`);
+  let failed = null;
   try {
     await prepare(p, io, mine.stage);
     mine.stage("repo");
@@ -86,8 +133,11 @@ export async function setup(p, { key = null }, io) {
     if (!there) return void io.out(`No repo was connected so far. Write /collab --${p} to your agent when you want to go on.`);
     mine.stage("pair");
     await letIn(p, there, io);
+  } catch (e) {
+    if (!/^stopped\b/.test(e.message)) failed = inbox.line1(e.brief ?? e.message, 400); // else the person stopped it
+    throw e;
   } finally {
-    mine.free();
+    mine.free(failed);
   }
 }
 
@@ -97,11 +147,15 @@ export async function setup(p, { key = null }, io) {
 const onPath = (name, env) => String(env.PATH ?? "").split(path.delimiter).some((d) => d && existsSync(path.join(d, name)));
 const TERMINALS = [["x-terminal-emulator", "-e"], ["gnome-terminal", "--"], ["konsole", "-e"], ["xterm", "-e"]];
 
+// Is there a screen to open it on, and is it wanted?
+const terminal = (env) => (env.DISPLAY || env.WAYLAND_DISPLAY ? TERMINALS.find(([t]) => onPath(t, env)) : null);
+export const canOpen = ({ env = process.env, os = process.platform, openWindow: other }) => Boolean(other) || (!["COLLAB_NO_WINDOW", "CI", "SSH_CONNECTION", "SSH_TTY"].some((v) => env[v]) && (["win32", "darwin"].includes(os) || Boolean(terminal(env))));
+
 // Opens the setup in a terminal window on this machine's screen. False when there is no screen to
 // open it on, or it isn't wanted (COLLAB_NO_WINDOW): then the person gets a line to run. The window
 // is a person's, so it gets none of the marks by which a command knows that an agent runs it.
 export function openWindow(p, { key, env = process.env, os = process.platform, run = spawnSync, start = spawn } = {}) {
-  if (["COLLAB_NO_WINDOW", "CI", "SSH_CONNECTION", "SSH_TTY"].some((v) => env[v])) return false;
+  if (!canOpen({ env, os })) return false;
   const mine = machine.personEnv(env);
   const args = ["bot", "setup", p, "--window", ...(key ? ["--for", key] : [])]; // fixed words and a hex key
   const cwd = files.dir(p); // not the repo's folder, which couldn't be removed while the window is open
@@ -117,8 +171,7 @@ export function openWindow(p, { key, env = process.env, os = process.platform, r
     writeFileSync(f, `#!/bin/sh\n${env.COLLAB_HOME ? `export COLLAB_HOME=${q(env.COLLAB_HOME)}\n` : ""}cd ${q(cwd)} && exec ${[process.execPath, machine.self(), ...args].map(q).join(" ")}\n`, { mode: 0o700 });
     return run("open", [f], { stdio: "ignore", timeout: 20_000, env: mine }).status === 0;
   }
-  const term = env.DISPLAY || env.WAYLAND_DISPLAY ? TERMINALS.find(([t]) => onPath(t, env)) : null;
-  if (!term) return false;
+  const term = terminal(env);
   start(term[0], [term[1], process.execPath, machine.self(), ...args], { detached: true, stdio: "ignore", env: mine, cwd }).on("error", () => {}).unref();
   return true;
 }

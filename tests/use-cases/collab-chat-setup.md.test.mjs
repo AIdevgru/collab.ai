@@ -1,6 +1,7 @@
 // Use case: tests/use-cases/collab-chat-setup.md
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { chatServer, until } from "../helpers/chat-server.mjs";
@@ -32,18 +33,19 @@ describe("The guided setup", () => {
   let w, fake, s, d, claude, codex, zoe, extraEnv, key;
   const windows = []; // what openWindow opened: { p, key, out(), done }
   let paste = async () => { throw new Error("nothing to paste"); };
+  const which = []; // what Zoe answers when there are two bots to choose from
   const quick = { everyMs: 20, patienceMs: 20_000 };
   // A window on Zoe's screen: the real command, in this process.
   const openWindow = (p, { key: k, env }) => {
     assert.ok(env.CLAUDE_CODE_SESSION_ID);
     const win = { p, key: k, text: "", enter: later() };
-    const person = w.agent("human", null, { extraEnv, io: { startHost, ...quick, ask: (q) => paste(q), askLine: () => win.enter.wait, out: (x) => { win.text += `${x}\n`; } } });
+    const person = w.agent("human", null, { extraEnv: { ...extraEnv, ...(env.CLAUDE_CONFIG_DIR ? { CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR } : {}) }, io: { startHost, ...quick, ask: (q) => paste(q), askLine: (q) => (/^1 or 2/.test(q) ? which.shift() : win.enter.wait), out: (x) => { win.text += `${x}\n`; } } });
     win.done = person.try("bot", "setup", p, "--window", "--for", k);
     windows.push(win);
     return true;
   };
   const io = { startHost, hostGoneMs: 400, personMs: 250, openWindow };
-  const join = (...more) => claude.run("join", "--tool", "claude", "--slack", ...more);
+  const join = (...more) => claude.run("join", "--tool", "claude", "--slack", "--setup", "manual", ...more); // who clicks: collab-chat-ways.md
   // What is set for the repo's collab, as every machine sees it.
   const setting = () => inbox.state(store.read(store.open(w.clone("ws"))).files).chats;
   // Pat's agent, on a machine of its own: another process, with another home.
@@ -73,7 +75,7 @@ describe("The guided setup", () => {
 
   test("1: closed halfway: the agent asks first, and opens it again only then", async () => {
     paste = async () => { throw Object.assign(new Error("stopped"), { name: "ChatError" }); };
-    const r = await claude.try("join", "--tool", "claude", "--as", "claude-otter", "--slack");
+    const r = await claude.try("join", "--tool", "claude", "--as", "claude-otter", "--slack", "--setup", "manual");
     claude.name = "claude-otter";
     windows[0].enter.done("");
     assert.equal(r.code, 2);
@@ -87,9 +89,9 @@ describe("The guided setup", () => {
     const shut = later();
     paste = async () => { await shut.wait; throw Object.assign(new Error("stopped"), { name: "ChatError" }); };
     const patient = { extraEnv, io: { ...io, personMs: 20_000 } };
-    const one = w.agent("claude", claude.sid, patient).try("join", "--tool", "claude", "--slack");
+    const one = w.agent("claude", claude.sid, patient).try("join", "--tool", "claude", "--slack", "--setup", "manual");
     await until("the window", () => files.guide("slack")?.stage === "tokens");
-    const two = w.agent("codex", codex.sid, patient).try("join", "--tool", "codex", "--as", "codex-birch", "--slack");
+    const two = w.agent("codex", codex.sid, patient).try("join", "--tool", "codex", "--as", "codex-birch", "--slack", "--setup", "manual");
     await until("the second is there", async () => /codex-birch/.test(await claude.run("who")));
     shut.done();
     for (const r of await Promise.all([one, two])) assert.match(r.err, /your user closed the window[^\n]*Ask them/);
@@ -102,19 +104,30 @@ describe("The guided setup", () => {
     assert.match(await join(), /Slack is being set up/);
     windows[1].enter.done("");
     await windows[1].done;
-    const r = await claude.try("join", "--tool", "claude", "--slack");
+    const r = await claude.try("join", "--tool", "claude", "--slack", "--setup", "manual");
     assert.match(r.err, /your user closed the window[^\n]*Ask them/);
     assert.equal(windows.length, 2, "no other window");
     windows.length = 1;
+  });
+
+  test("1: when the setup itself fails, the agent hears why, and not that Zoe closed it", async () => {
+    paste = async () => { throw Object.assign(new Error("this did not work: npx something"), { name: "ChatError", brief: "Microsoft's Teams CLI failed, and says: no" }); };
+    const r = await claude.try("join", "--tool", "claude", "--slack", "--setup", "manual");
+    assert.equal(r.code, 2);
+    assert.match(r.err, /did not work: Microsoft's Teams CLI failed, and says: no\nThe window shows that too\. Help them[^\n]*it may print a secret[^\n]*run this again/);
+    assert.doesNotMatch(r.err, /npx/, "a command that prints a secret isn't for the agent");
+    assert.doesNotMatch(r.err, /closed the window/);
+    assert.match(windows[1].text, /This did not work: this did not work: npx something/);
+    windows.pop().enter.done("");
   });
 
   test("1: a window opens on Zoe's screen, one, and the agent waits for it", async () => {
     const here = later();
     paste = async (q) => { await here.wait; return /Bot User/.test(q) ? s.bot : s.app; };
     const out = await join();
-    assert.match(out, /Slack is being set up: a window opened on your user's screen[\s\S]*Then run this again right away[\s\S]*join --tool claude --slack\nNever ask for a token/);
-    assert.match(await join("--server", "Test team"), /being set up[\s\S]*--slack --server "Test team"/, "what was asked for isn't forgotten");
-    assert.match(await join("--channel"), /being set up[\s\S]*--slack --channel\nNever/);
+    assert.match(out, /Slack is being set up: a window opened on your user's screen[\s\S]*Then run this again right away[\s\S]*join --tool claude --slack --setup manual\nNever ask for a token/);
+    assert.match(await join("--server", "Test team"), /being set up[\s\S]*--slack --server "Test team" --setup manual/, "what was asked for isn't forgotten");
+    assert.match(await join("--channel"), /being set up[\s\S]*--slack --channel --setup manual\nNever/);
     assert.equal(windows.length, 2);
     assert.match(windows[1].text, /Step 1 of 3: the app/);
     assert.ok(!s.channel("ws-bots"));
@@ -308,7 +321,7 @@ describe("The guided setup", () => {
     s.bot = "xoxb-test-bot-token-2";
     paste = async (q) => (/Bot User/.test(q) ? s.bot : s.app);
     // The window is quick this time, so that the agent goes straight on.
-    const r = await claude.try("join", "--tool", "claude", "--slack");
+    const r = await claude.try("join", "--tool", "claude", "--slack", "--setup", "manual");
     const { out } = r;
     assert.equal(r.code, 0, `${r.err}\nThe window: ${windows[2]?.text}`);
     assert.match(out, /Slack: connected as collab[\s\S]*#ws-chat: the product owner's channel/);
@@ -353,5 +366,70 @@ describe("The guided setup", () => {
     const before = d.channels.length;
     assert.match((await claudeD()).err, /the bot may not read #talk\. In that channel's settings/);
     assert.equal(d.channels.length, before);
+  });
+
+  test("11: the bot of Claude Code's Discord plugin is used only when Zoe says so", async () => {
+    const stop = () => zoe.run("bot", "stop", "discord");
+    await stop();
+    files.dropCreds("discord");
+    d.closed.clear();
+    d.hidden.clear();
+    d.flags = 0;
+    d.guilds = [{ id: "900", name: "Test server" }];
+    const CLAUDE_CONFIG_DIR = path.join(HOME, "with-the-plugin");
+    mkdirSync(path.join(CLAUDE_CONFIG_DIR, "channels", "discord"), { recursive: true });
+    writeFileSync(path.join(CLAUDE_CONFIG_DIR, "channels", "discord", ".env"), `DISCORD_BOT_TOKEN=${d.token}\n`);
+    const plugged = w.agent("claude", claude.sid, { extraEnv: { ...extraEnv, CLAUDE_CONFIG_DIR }, io: { ...io, personMs: 20_000 } });
+    const joinD = () => plugged.run("join", "--tool", "claude", "--discord", "--setup", "manual");
+    const before = windows.length;
+
+    // A bot of collab's own. Nothing is done with the plugin's.
+    which.push("3", "");
+    let flags = null;
+    paste = async () => { flags = d.flags; return d.token; };
+    let out = await joinD();
+    assert.equal(windows.length, before + 1);
+    const [first] = windows.slice(-1);
+    assert.match(first.text, /plugin has a bot on this machine already: collab-bot, in Test server\.\nWhich bot shall collab use\?\n {2}1 {2}A new one[^\n]*\(Recommended\)\n {2}2 {2}The plugin's\.[\s\S]*Type 1 or 2\.[\s\S]*Step 1 of 2: the app/);
+    assert.equal(flags, 0, "looking at it changed nothing");
+    assert.match(out, /Discord: connected as collab-bot, in Test server\.\n/);
+    first.enter.done("");
+    await first.done;
+
+    // The plugin's: nothing to paste. It isn't asked again.
+    await stop();
+    files.dropCreds("discord");
+    paste = async () => { throw new Error("nothing to paste"); };
+    which.push("2");
+    out = await joinD();
+    assert.match(out, /Discord: connected as collab-bot, in Test server\. It uses the token from Claude Code's Discord plugin/);
+    assert.ok(d.flags & (1 << 19), "now it is collab's too");
+    windows.at(-1).enter.done("");
+    await windows.at(-1).done;
+    await stop();
+    out = await joinD();
+    assert.match(out, /It uses the token from Claude Code's Discord plugin/);
+    assert.equal(windows.length, before + 2);
+
+    // A repo that was connected before anybody was asked: joining again, twice, doesn't cut it off.
+    rmSync(path.join(HOME, ".collab", "chat", "discord", "creds.json"));
+    const { tokens, ...room } = files.rooms("discord")[0];
+    assert.match(tokens, /plugin/);
+    files.saveRoom("discord", room);
+    for (let i = 0; i < 2; i++) {
+      assert.match(await joinD(), /connected as collab-bot[^\n]*It uses the token from Claude Code's Discord plugin/);
+      assert.ok(files.creds("discord", {}).token, "the bot process finds it too");
+    }
+    assert.equal(windows.length, before + 2, "and nobody is asked");
+
+    assert.match(await zoe.run("bot", "logout", "discord"), /The plugin keeps its bot and its token/);
+
+    // A token in the environment goes before all others, so new ones wouldn't help.
+    const stale = w.agent("claude", claude.sid, { extraEnv: { ...extraEnv, DISCORD_BOT_TOKEN: "an.old.one" }, io });
+    const r = await stale.try("join", "--tool", "claude", "--discord", "--setup", "manual");
+    assert.equal(r.code, 2);
+    assert.match(r.err, /the bot token isn't valid \(any more\)\. It comes from DISCORD_BOT_TOKEN in the environment[^\n]*take it out there/);
+    assert.ok(!r.err.includes("an.old.one"));
+    assert.equal(windows.length, before + 2);
   });
 });

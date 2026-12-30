@@ -22,7 +22,7 @@ export const { VERSION } = await load("version");
 export const { CHATS } = inbox;
 
 // Not used on the real platform enough yet to promise anything.
-const BETA = new Set(["discord", "teams"]);
+const BETA = new Set(["teams"]);
 export const betaNote = (p) => (BETA.has(p) ? `The ${CHATS[p]} bot is in beta: expect rough edges, and please report them at https://github.com/AIdevgru/collab.ai/issues` : "");
 
 // How a person or an agent runs the collab that has these bots.
