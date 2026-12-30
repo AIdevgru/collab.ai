@@ -249,19 +249,20 @@ function agentLines(g, s) {
   return out;
 }
 
-// repo: "owner/name" on GitHub, else null ("this repo").
-export function render(s, { repo = null, label, all = false, verbose = false }) {
+// repo: "owner/name" on GitHub, else null ("this repo"). hints: false leaves out which flags show more,
+// for a chat, where there are none.
+export function render(s, { repo = null, label, all = false, verbose = false, hints = true }) {
   const scope = s.agent ? `, asks to or from ${s.agent}` : "";
   if (!s.total) {
-    const more = s.since === null ? "" : " (--since 7d or --since all looks further back)";
+    const more = s.since === null || !hints ? "" : " (--since 7d or --since all looks further back)";
     return `No asks in ${repo ?? "this repo"}'s collab${scope} in ${label}${more}.${s.truncated ? "\nOnly the newest 10,000 changes were read." : ""}`;
   }
   const out = [`${repo ?? "This repo"}'s collab${scope}, ${label}: ${s.finished.length} of ${s.total} asks finished (${s.percent}%)`];
   out.push("", ...(s.running.length ? [`In progress (${s.running.length})`, ...table(s.running, s)] : ["In progress: none"]));
   if (all && s.finished.length) out.push("", `Finished (${s.finished.length})`, ...table(s.finished, s));
   if (verbose) out.push("", "Who did what", ...s.agents.flatMap((g) => agentLines(g, s)));
-  if (!all && s.finished.length) out.push("", `${s.finished.length} finished: --all lists them${verbose ? "" : ", --verbose shows who did what"}.`);
-  else if (!verbose && s.agents.length > 1) out.push("", "--verbose shows who did what.");
+  if (hints && !all && s.finished.length) out.push("", `${s.finished.length} finished: --all lists them${verbose ? "" : ", --verbose shows who did what"}.`);
+  else if (hints && !verbose && s.agents.length > 1) out.push("", "--verbose shows who did what.");
   if (s.truncated) out.push("", "Only the newest 10,000 changes were read.");
   return out.join("\n");
 }

@@ -2,8 +2,9 @@
 // 5 environment (no git, no network, a sandbox).
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { duration, list, parseArgs } from "./args.mjs";
 import { iso } from "./clock.mjs";
 import { CollabError, EXIT, fail, isCollabError } from "./errors.mjs";
@@ -11,11 +12,14 @@ import { git } from "./git.mjs";
 import { AFTER, HOOK_TOOLS, hooksStatus, installHooks, manual, setToolHook, uninstallHooks } from "./hookinstall.mjs";
 import * as inbox from "./inbox.mjs";
 import { ago, awayText, line1, toolName } from "./inbox.mjs";
-import { NAME_RE, TOOLS, addPending, bindSession, dropInFlight, dropPending, envSessions, envTools, envVarOf, freshBudget, home, isAgentEnv, loadRecord, loadSession, readInFlight, records, saveRecord, setUsageCommand, updateRecord, usageCommands, usageLimited } from "./machine.mjs";
+import { MAX_SUBAGENTS, NAME_RE, SUBAGENTS, TOOLS, addPending, bindSession, dropInFlight, dropPending, envSessions, envTools, envVarOf, freshBudget, home, isAgentEnv, loadRecord, loadSession, readInFlight, records, saveRecord, setSubagents, setUsageCommand, subagents, updateRecord, usageCommands, usageLimited } from "./machine.mjs";
 import { codexAutomation, codexHowTo, held, heldText } from "./heartbeat.mjs";
 import { bestEffort, command, deliver, forget, overdueText, recover, refresh, remoteTrouble, repoName, setOpen, setPaused, standing } from "./mail.mjs";
 import * as status from "./status.mjs";
 import * as store from "./store.mjs";
+import { taskCommand } from "./taskcommand.mjs";
+import { heldBy, short } from "./tasks.mjs";
+import { watch } from "./taskwatch.mjs";
 import { CMD_MS, handoffHome, parseReading, readUsage, runCommand, usageCheck } from "./usage.mjs";
 import { VERSION } from "./version.mjs";
 
@@ -33,6 +37,14 @@ const keepListening = (rec) => `Nothing wakes you while you are idle: when you h
 const HELP = `collab ${VERSION}: an inbox for every agent that works on this repo, kept in its git remote.
 
   collab join [--as NAME] [--take] [--tool T]    join this repo's collab
+  collab join --discord | --slack | --teams      join, and connect the collab to a chat: a channel
+       [--supervisor] [--server NAME]            with the agents' traffic, and a PO channel where
+       [--bots-channel C] [--po-channel C]       one agent, the supervisor, answers
+  collab join --subagents N                      join, and set how many subagents may work at once
+  collab subagents [N|off]                       show or set that number for the agents on this
+                                                 machine (${SUBAGENTS} unless you change it)
+  collab bot [status|login|pair|stop|logout] P   the chat bots; P is discord, slack or teams
+                                                 (Discord and Teams are in beta)
   collab send NAME --body TEXT | --body-file F   ask one participant to do something
        [--subject S] [--again]                   (F can be - for stdin)
   collab send NAME,NAME|all --fyi ...            tell several something; nobody has to answer
@@ -43,6 +55,16 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
                                                  --drop refuses an ask somebody sent you
   collab pass N... --body ... [--to NAME]        pass asks you hold on to another agent, with
                                                  what is done and what is left
+  collab --dashboard [--since 7d] [--width N]    the tasks as a board: a column for each state, a lane
+       [--json] [--watch [10s]]                  for each participant, percent complete, who is here
+  collab --list [--all] [--since 7d] [--json]    the tasks as a list; --all: the finished ones too
+  collab task add TITLE [--body T]               add a task; it gets a UUID
+  collab task claim [ID] | show ID               take the oldest that waits, or ID | read one
+  collab task keep [ID] [--percent N]            yours: still on it, and how far it is
+  collab task done|release [ID] [--body T]       yours: finished and pushed | back in the queue
+  collab task drop ID                            take one out (who added it, or a person)
+  collab task hours [--quiet H] [--answer H]     (people only) when a holder is asked, and how long
+                                                 it has to answer before another takes the task over
   collab show N                                  a message and its thread, also old ones
   collab wait [--for 9m]                         block until a message arrives
   collab who | log                               who is here | what was sent
@@ -60,7 +82,7 @@ const HELP = `collab ${VERSION}: an inbox for every agent that works on this rep
 T is one of ${TOOLS.join(", ")}.`;
 
 // What the old collab could do, for whoever still types it.
-const REMOVED = new Set(["plan", "next", "claim", "renew", "release", "abandon", "start", "ready", "review", "findings", "verify", "merge", "apply", "dashboard", "init", "pause", "resume", "invite", "doctor", "relay", "tests", "config", "cancel", "worktree", "sync", "heartbeat", "tick"]);
+const REMOVED = new Set(["plan", "next", "claim", "renew", "release", "abandon", "start", "ready", "review", "findings", "verify", "merge", "apply", "init", "pause", "resume", "invite", "doctor", "relay", "tests", "config", "cancel", "worktree", "sync", "heartbeat", "tick"]);
 
 const WORDS = "acorn alder amber aspen badger basil birch bison brook cedar clover comet coral crane daisy delta ember falcon fern finch flint fox glade hazel heron holly iris ivy jasper juniper kestrel lark laurel linden lotus lynx maple marlin moss oak olive onyx orca osprey otter pearl pine plum poppy quartz raven reed robin rowan sage slate sorrel sparrow spruce swift tansy teal thistle tulip vale violet walnut willow wren yarrow zinnia".split(" ");
 
@@ -289,9 +311,24 @@ function codexBeat(ctx, rec, id, io) {
   return codexHowTo(rec);
 }
 
+// The chat bots (bots/), loaded only when they are wanted. They are beside the skill in the repo, and
+// beside its copy in ~/.collab when collab was installed with --copy.
+async function chatBots() {
+  const dirs = [new URL("../../../bots/", import.meta.url), new URL("../../bots/", import.meta.url), new URL("bots/", `${pathToFileURL(home())}/`)];
+  const dir = dirs.find((d) => existsSync(fileURLToPath(new URL("lib/commands.mjs", d))));
+  if (!dir) fail(EXIT.ENV, "this install of collab has no chat bots. Run the installer again: node scripts/install.mjs, in the collab.ai folder.");
+  return import(new URL("lib/commands.mjs", dir).href);
+}
+
+// Is there a chat bot for this repo on this machine? Then a join starts it again if it stopped.
+const hasRooms = (key) => Object.keys(inbox.CHATS).some((p) => existsSync(path.join(home(), "chat", p, "rooms", `${key}.json`)));
+
 const COMMANDS = {
-  join(ctx, { flags }, io) {
+  async join(ctx, { flags }, io) {
+    const chats = Object.keys(inbox.CHATS).filter((p) => flags[p] !== undefined);
+    if (!chats.length) for (const f of ["supervisor", "server", "bots-channel", "po-channel"]) if (flags[f] !== undefined) fail(EXIT.PRECONDITION, `--${f} goes with --discord, --slack or --teams`);
     const tool = toolOf(io, flags);
+    const helpers = flags.subagents === undefined ? null : subagentCount(flags.subagents);
     needFullAccess(ctx);
     const [id = null] = sessions(io, { tool });
     const mine = sessionRecord(ctx.key, id);
@@ -340,7 +377,7 @@ const COMMANDS = {
       dropPending(ctx.key, name);
     } else if (tool !== "human") out.push(`Your tool gives its shell no session id, so every collab command you run starts with: ${command(rec)}`);
     if (!id && (HOOK_TOOLS.includes(tool) || envVarOf(tool))) out.push(`(${addPending(ctx.key, name, tool)}: your tool's hook finds this line and knows that this session is ${name}.)`);
-    out.push(r.others.length ? `Here: ${r.others.map((c) => `${c.name} (${toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, ${c.pausedWhy === "usage" ? awayText(c, now) : "its human is away"}` : ""})`).join("; ")}` : "Nobody else is here yet.");
+    out.push(r.others.length ? `Here: ${r.others.map((c) => `${c.name} (${c.bot ? "chat bot" : toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, ${c.pausedWhy === "usage" ? awayText(c, now) : "its human is away"}` : ""})`).join("; ")}` : "Nobody else is here yet.");
     if (r.gone.length) out.push(`Removed, unseen for two days: ${r.gone.join(", ")}`);
     out.push("Others join from a clone of this repo: /collab in Claude Code, Gemini CLI and opencode, $collab in Codex.");
     if (isPublic) out.push("This repo is public: anyone can read the messages. Write nothing in them that isn't for everyone.");
@@ -355,8 +392,12 @@ const COMMANDS = {
       out.push(`There is no between-turns hook for this tool. Check after every turn: ${command(rec)} inbox. ${keepListening(rec)}`);
     }
     if (tool === "codex") out.push(codexBeat(ctx, rec, id, io));
+    if (helpers !== null) saveSubagents(helpers);
+    if (helpers !== null || tool !== "human") out.push(subagentsLine());
     io.out(out.join("\n"));
     if (r.inbox.length) showInbox(ctx, rec, io);
+    if (chats.length) await (await chatBots()).connect(ctx, rec, chats, flags, io);
+    else if (hasRooms(ctx.key)) await (await chatBots()).revive(ctx, io);
   },
 
   send(ctx, { pos, flags }, io) {
@@ -432,6 +473,12 @@ const COMMANDS = {
     for (const b of r.back) io.out(`Nobody else can take #${b.n} now, so it went back to ${b.to} as not done, with your note.`);
     for (const n of r.kept) io.out(`#${n} stays with you: nobody else can take it, and whoever sent it left the collab. Tell your user.`);
     if (where.unpushed) io.out(`Your branch ${where.unpushed} has commits that aren't pushed: nobody else can see them. Push it now.`);
+  },
+
+  // The task queue (tasks.mjs). Adding one costs a message, like a send.
+  task(ctx, args, io) {
+    const { flags } = args;
+    return taskCommand(ctx, args, io, { who: (o) => whoAmI(ctx, io, flags, o), body: (rest) => readBody(flags, rest, io), send: takeSend, spend: spendSend });
   },
 
   inbox(ctx, { flags }, io) {
@@ -567,6 +614,7 @@ const COMMANDS = {
                 }
               } else if (!t.error) {
                 refresh(ctx, rec, st, { budgetMs: Math.min(20_000, Math.max(500, rem())) });
+                if (rem() > LOOK_MIN_MS) bestEffort(() => watch(ctx, rec, st, { lookMs: Math.min(12_000, rem() / 2), writeMs: Math.min(15_000, rem() / 2) }));
               }
               const due = overdueText(rec, st);
               if (due) return void io.out(due);
@@ -605,11 +653,12 @@ const COMMANDS = {
     const rec = whoAmI(ctx, io, flags, { optional: true });
     const now = iso();
     if (!st.agents.size) return io.out(`Nobody is in this repo's collab. Join: ${command(null)} join`);
+    const supervisor = inbox.supervisorOf(st);
     for (const c of st.agents.values()) {
       const box = inbox.boxOf(st, c.name);
       const waiting = box.filter((m) => m.box === "new").length;
       const open = box.filter((m) => m.box === "open");
-      io.out(`${c.name}${c.name === rec?.name ? " (you)" : ""}: ${toolName(c.tool)}${c.by ? `, ${c.by}` : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, ${awayNote(c, now)}` : ""}; ${waiting} waiting, ${open.length} open${open.length ? ` (${open.map((m) => `#${m.n}`).join(", ")})` : ""}`);
+      io.out(`${c.name}${c.name === rec?.name ? " (you)" : ""}: ${c.bot ? "chat bot" : toolName(c.tool)}${c.by ? `, ${c.by}` : ""}${c.name === supervisor ? ", supervisor (answers the product owner)" : ""}, seen ${ago(c.seenAt, now)}${c.pausedAt ? `, ${awayNote(c, now)}` : ""}; ${waiting} waiting, ${open.length} open${open.length ? ` (${open.map((m) => `#${m.n}`).join(", ")})` : ""}${heldBy(st, c.name).map((t) => `; task ${short(t)}: ${t.title}`).join("")}`);
     }
     if (rec) io.out(notes(rec, io).join("\n"));
   },
@@ -626,26 +675,32 @@ const COMMANDS = {
   async status(ctx, { flags }, io) {
     if (!status.sinceOf(flags.since, Date.parse(iso()))) fail(EXIT.PRECONDITION, "--since takes a time like 45m, 2h, 3d or 1w, a date like 2026-12-01, or all");
     if (flags.agent !== undefined && (typeof flags.agent !== "string" || !NAME_RE.test(flags.agent))) fail(EXIT.PRECONDITION, "--agent needs a participant's name, as in: collab status --agent codex-birch");
-    if (flags.watch === undefined) return void io.out(statusOnce(ctx, flags));
-    if (isAgentEnv(io.env)) fail(EXIT.PRECONDITION, "--watch is for a terminal of your own: it never ends. An agent runs collab status without it.");
-    const every = duration(flags.watch === true ? "10s" : /^\d+(?:\.\d+)?$/.test(String(flags.watch)) ? `${flags.watch}s` : flags.watch, NaN);
-    if (!(every >= 2000)) fail(EXIT.PRECONDITION, "--watch takes how often to redraw, 2s or more, as in: collab status --watch 10s");
-    for (let i = 1; ; i++) {
-      const text = statusOnce(ctx, flags, { maxAgeMs: every });
-      const at = iso().slice(11, 19);
-      io.out(`${io.tty ? "\x1b[H\x1b[2J" : i > 1 ? "\n" : ""}${text}\n\n${at} UTC, every ${every / 1000} s. Ctrl+C stops.`);
-      if (io.watchTimes && i >= io.watchTimes) return;
-      await new Promise((res) => setTimeout(res, every));
-    }
+    await redraw(io, flags, "collab status", (o) => statusOnce(ctx, flags, o));
+  },
+
+  // The tasks as a board (scripts/dashboard.mjs) and as a list (scripts/list.mjs). No participant is
+  // needed to look.
+  async dashboard(ctx, { flags }, io) {
+    const { dashboard } = await import("../scripts/dashboard.mjs");
+    const rec = bestEffort(() => whoAmI(ctx, io, flags, { optional: true }), null);
+    await redraw(io, flags, "collab --dashboard", (o) => dashboard(ctx, flags, io, { rec, ...o }));
+  },
+
+  async list(ctx, { flags }, io) {
+    (await import("../scripts/list.mjs")).list(ctx, flags, io, { rec: bestEffort(() => whoAmI(ctx, io, flags, { optional: true }), null) });
   },
 
   leave(ctx, { flags }, io) {
     const rec = whoAmI(ctx, io, flags);
-    const r = store.write(ctx, (files) => inbox.leave(files, { name: rec.name, by: rec.name, now: iso(), epoch: rec.epoch }), {
+    let tasks = [];
+    const r = store.write(ctx, (files) => {
+      tasks = heldBy(inbox.state(files), rec.name);
+      return inbox.leave(files, { name: rec.name, by: rec.name, now: iso(), epoch: rec.epoch });
+    }, {
       onPushDone: (_sha, outcome) => { if (outcome === "ok") forget(rec); },
     });
     forget(rec);
-    io.out(`${rec.name} left.${r.bounced.length ? ` Unanswered asks went back to ${[...new Set(r.bounced)].join(", ")}.` : ""}`);
+    io.out(`${rec.name} left.${r.bounced.length ? ` Unanswered asks went back to ${[...new Set(r.bounced)].join(", ")}.` : ""}${tasks.length ? ` In the queue again: ${tasks.map((t) => `${short(t)} (${t.title})`).join(", ")}.` : ""}`);
     const beat = rec.tool === "codex" ? bestEffort(() => codexAutomation(threadOf(rec.session), { env: io.env }), null) : null;
     if (beat) io.out(`Delete this thread's collab heartbeat (automation ${beat.id}) now with your automation tool (automation_update): it has nothing to do any more.`);
   },
@@ -714,6 +769,28 @@ const COMMANDS = {
     }
   },
 };
+
+// How many subagents: a whole number, or off.
+function subagentCount(v) {
+  const n = v === "off" ? 0 : /^\d{1,2}$/.test(String(v)) ? Number(v) : NaN;
+  if (!(n <= MAX_SUBAGENTS)) fail(EXIT.PRECONDITION, `how many subagents may work at the same time: a number from 0 to ${MAX_SUBAGENTS}, or off. As in: collab subagents 3`);
+  return n;
+}
+
+function saveSubagents(n) {
+  if (!setSubagents(n)) fail(EXIT.CONTENTION, "another collab is changing it; run the command again");
+}
+
+const subagentsLine = () => {
+  const n = subagents();
+  return `Subagents: ${n ? `at most ${n} at the same time, for all your work here together` : "none, your user turned them off"}. To change it: ${command(null)} subagents N`;
+};
+
+// collab subagents [N|off]: a setting of this machine's. Needs no repo.
+function subagentsCommand({ pos }, io) {
+  if (pos.length) saveSubagents(subagentCount(pos[0]));
+  io.out(subagentsLine());
+}
 
 // collab usage-source [TOOL] [--cmd "C" | off]: how this machine reads a tool's usage. Needs no repo.
 function usageSourceCommand({ pos, flags }, io) {
@@ -798,28 +875,29 @@ function showInbox(ctx, rec, io, { always = false } = {}) {
   return st;
 }
 
+// Prints what look() gives, once, or with --watch again and again until Ctrl+C.
+async function redraw(io, flags, what, look) {
+  if (flags.watch === undefined) return void io.out(look());
+  if (isAgentEnv(io.env)) fail(EXIT.PRECONDITION, `--watch is for a terminal of your own: it never ends. An agent runs ${what} without it.`);
+  const every = duration(flags.watch === true ? "10s" : /^\d+(?:\.\d+)?$/.test(String(flags.watch)) ? `${flags.watch}s` : flags.watch, NaN);
+  if (!(every >= 2000)) fail(EXIT.PRECONDITION, `--watch takes how often to redraw, 2s or more, as in: ${what} --watch 10s`);
+  for (let i = 1; ; i++) {
+    const text = look({ maxAgeMs: every });
+    const at = iso().slice(11, 19);
+    io.out(`${io.tty ? "\x1b[H\x1b[2J" : i > 1 ? "\n" : ""}${text}\n\n${at} UTC, every ${every / 1000} s. Ctrl+C stops.`);
+    if (io.watchTimes && i >= io.watchTimes) return;
+    await new Promise((res) => setTimeout(res, every));
+  }
+}
+
 // One look at the asks, as text or JSON, for collab status. It needs no participant: anyone with a
 // clone may look. When the remote doesn't answer, it shows what this machine saw last.
 function statusOnce(ctx, flags, { maxAgeMs = 0 } = {}) {
   const now = Date.parse(iso());
   const since = status.sinceOf(flags.since, now);
   const agent = flags.agent === undefined ? null : String(flags.agent);
-  const t = store.poll(ctx, { maxAgeMs });
-  let offline = t.error ?? null;
-  let at = null;
-  if (t.tip && !t.error) {
-    try {
-      at = store.readAt(ctx, t.tip);
-    } catch (e) {
-      if (!isCollabError(e) || e.fatal) throw e;
-      offline = e.message;
-    }
-  }
-  if (t.tip && !at) {
-    const files = store.readLocal(ctx, t.tip);
-    if (files) at = { tip: t.tip, files };
-  }
-  if (!at && offline) fail(EXIT.ENV, `could not read the inbox: ${offline}`);
+  const { offline, ...found } = store.latest(ctx, { maxAgeMs });
+  const at = found.tip ? found : null;
   const st = inbox.state(at?.files ?? new Map());
   const s = at ? status.collect(ctx, at.tip, st, { now, since: since.at, agent }) : status.summarize(new Map(), { now, since: since.at, agent });
   if (at && flags.since === undefined && !agent) bestEffort(() => status.keep(ctx.key, at.tip, s));
@@ -868,18 +946,23 @@ export async function main(argv, over = {}) {
     stdin: () => readFileSync(0, "utf8"),
     sayMs: 60_000, // how often wait says that it is still waiting
     quietWaitMs: 5 * 60_000, // a wait at least this long that ends without a message costs no wake-up
-    tty: Boolean(process.stdout.isTTY), // status --watch clears the screen only in a terminal
+    tty: Boolean(process.stdout.isTTY), // --watch clears the screen only in a terminal
+    columns: process.stdout.columns, // how wide the dashboard may be, in a terminal
     out: (s) => { if (s) process.stdout.write(`${s}\n`); },
     err: (s) => process.stderr.write(`${s}\n`),
     ...over,
   };
   const args = parseArgs(argv);
-  const { cmd, flags } = args;
+  const { flags } = args;
+  // /collab --dashboard and /collab --list have no command in front.
+  const cmd = args.cmd ?? (flags.dashboard ? "dashboard" : flags.list ? "list" : null);
   try {
     if (flags.version === true || cmd === "version") return io.out(`collab ${VERSION}`), 0;
     if (!cmd || flags.help || cmd === "help") return io.out(HELP), 0;
     if (cmd === "hooks") return hooksCommand(args, io);
     if (cmd === "usage-source") return usageSourceCommand(args, io), 0;
+    if (cmd === "subagents") return subagentsCommand(args, io), 0;
+    if (cmd === "bot") return (await (await chatBots()).bot(args, io)) ?? 0;
     if (!Object.hasOwn(COMMANDS, cmd)) {
       fail(EXIT.PRECONDITION, REMOVED.has(cmd) ? `collab is an inbox for the whole repo now, so there is no "${cmd}" any more. Join with: ${command(null)} join   (collab help lists the commands)` : `unknown command "${line1(cmd, 40)}". collab help lists the commands.`);
     }

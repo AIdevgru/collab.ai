@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { makeRepo } from "./bare-remote.mjs";
 
 export const BIN = fileURLToPath(new URL("../../skills/collab/bin/collab.mjs", import.meta.url));
-const AGENT_VARS = /^(CLAUDE|CODEX_|GEMINI_|ANTIGRAVITY_|AGY_|OPENCODE|AI_AGENT|COLLAB_|XDG_|GH_TOKEN|GITHUB_TOKEN)/;
+const AGENT_VARS = /^(CLAUDE|CODEX_|GEMINI_|ANTIGRAVITY_|AGY_|OPENCODE|AI_AGENT|COLLAB_|XDG_|GH_TOKEN|GITHUB_TOKEN|DISCORD_|SLACK_|TEAMS_)/;
 
 export const HOME = realpathSync.native(mkdtempSync(path.join(tmpdir(), "collab-home-")));
 for (const k of Object.keys(process.env)) if (AGENT_VARS.test(k)) delete process.env[k];
@@ -43,8 +43,8 @@ export function world() {
   };
 
   // An agent: a session of a tool in a clone, on this machine or (machine: "b") on another one.
-  // sid null: a session of a tool that gives its shell no session id.
-  function agent(tool, sid, { dir = clone("ws"), machine = null, extraEnv = {} } = {}) {
+  // sid null: a session of a tool that gives its shell no session id. io: more for the command line's io.
+  function agent(tool, sid, { dir = clone("ws"), machine = null, extraEnv = {}, io = {} } = {}) {
     const env = { ...process.env, ...MARK[tool], ...(sid && IDS[tool] ? { [IDS[tool]]: sid } : {}), ...extraEnv };
     const home = machine ? path.join(HOME, `machine-${machine}`) : process.env.COLLAB_HOME;
     const there = async (fn) => {
@@ -62,7 +62,7 @@ export function world() {
     a.try = (...argv) => there(async () => {
       let out = "";
       let err = "";
-      const code = await main(argv, { cwd: a.dir, env, out: (s) => { if (s) out += `${s}\n`; }, err: (s) => { err += `${s}\n`; }, stdin: () => a.stdin });
+      const code = await main(argv, { cwd: a.dir, env, out: (s) => { if (s) out += `${s}\n`; }, err: (s) => { err += `${s}\n`; }, stdin: () => a.stdin, ...io });
       return { code, out, err };
     });
     a.run = async (...argv) => {

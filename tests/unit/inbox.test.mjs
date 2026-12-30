@@ -691,3 +691,74 @@ describe("a card that takes no work", () => {
     }
   });
 });
+
+describe("chat bots", () => {
+  const bot = (w, name, platform, supervisor) => w.do("join", { name, tool: "human", by: `#app-po on ${platform}`, epoch: `e-${name}`, extra: { bot: platform, ...(supervisor ? { supervisor } : {}) } });
+
+  test("a bot's card says what it is; a made-up one is taken for a person", () => {
+    const w = world("ann", "bob");
+    bot(w, "po-discord", "discord", "bob");
+    const st = w.st();
+    assert.equal(st.agents.get("po-discord").bot, "discord");
+    assert.equal(inbox.supervisorOf(st), "bob");
+    assert.deepEqual(inbox.workers(st).map((c) => c.name), ["ann", "bob"]);
+    w.files.set("agents/po-discord.json", JSON.stringify({ ...st.agents.get("po-discord"), bot: "constructor", supervisor: "../x" }));
+    assert.equal(w.st().agents.get("po-discord").bot, undefined);
+    assert.equal(inbox.supervisorOf(w.st()), null);
+  });
+
+  test("no ask is ever passed on to a bot", () => {
+    const w = world("ann", "bob");
+    bot(w, "po-discord", "discord", "bob");
+    const n = w.ask("ann", "bob");
+    w.pick("bob");
+    const r = w.do("pass", { from: "bob", epoch: "e-bob", ns: [n], body: "half done", to: "po-discord" });
+    assert.deepEqual([r.passed, r.back.map((b) => b.n)], [[], [n]]);
+  });
+
+  test("the supervisor is one for all bots; a question nobody picked up goes along, one picked up stays", () => {
+    const w = world("ann", "bob");
+    bot(w, "po-discord", "discord", "ann");
+    bot(w, "po-slack", "slack", "ann");
+    const first = w.ask("po-discord", "ann", "one");
+    w.pick("ann");
+    const second = w.ask("po-discord", "ann", "two");
+    const other = w.ask("po-discord", "ann", "for ann herself");
+    const r = w.do("supervise", { by: "po-discord", epoch: "e-po-discord", supervisor: "bob", ns: [first, second], why: "Zoe asked for it" });
+    assert.deepEqual(r.moved, [second]);
+    const st = w.st();
+    assert.deepEqual([...st.agents.values()].filter((c) => c.bot).map((c) => c.supervisor), ["bob", "bob"]);
+    assert.ok(w.box("bob").includes(`new #${second} ask`));
+    assert.ok(w.box("ann").includes(`open #${first} ask`) && w.box("ann").includes(`new #${other} ask`));
+    const told = inbox.boxOf(st, "bob").find((m) => m.kind === "note");
+    assert.match(told.body, /You are the supervisor in the product owner's channel \(#app-po on discord; #app-po on slack\): Zoe asked for it/);
+    assert.ok(inbox.boxOf(st, "ann").some((m) => m.kind === "note" && /bob is the supervisor now/.test(m.subject)));
+    // An agent may take it over itself; only the one before it is told.
+    const n = w.st().next;
+    w.do("supervise", { by: "ann", epoch: "e-ann", supervisor: "ann" });
+    assert.equal(inbox.supervisorOf(w.st()), "ann");
+    assert.equal(w.st().agents.get("ann").supervisor, undefined);
+    assert.deepEqual(w.st().messages.filter((m) => m.n >= n).map((m) => m.owner), ["bob"]);
+  });
+
+  test("a supervisor is an agent that is here, where a chat is connected", () => {
+    const w = world("ann");
+    assert.throws(() => w.do("supervise", { by: "ann", epoch: "e-ann", supervisor: "ann" }), /no chat is connected/);
+    bot(w, "po-discord", "discord");
+    assert.throws(() => w.do("supervise", { by: "po-discord", epoch: "e-po-discord", supervisor: "zed" }), /no agent called zed\. Here: ann/);
+    assert.throws(() => w.do("supervise", { by: "po-discord", epoch: "e-po-discord", supervisor: "po-discord" }), /no agent called/);
+    assert.throws(() => w.do("supervise", { by: "po-discord", epoch: "another", supervisor: "ann" }), /another session took that name over/);
+  });
+
+  test("a bot takes just the messages it posted, and only an ask stays open", () => {
+    const w = world("ann");
+    bot(w, "po-discord", "discord", "ann");
+    const q = w.ask("po-discord", "ann");
+    w.pick("ann");
+    const a = w.do("reply", { from: "ann", epoch: "e-ann", n: q, body: "done" }).n;
+    const ask = w.ask("ann", "po-discord", "CSV or JSON?");
+    const late = w.ask("ann", "po-discord", "and one that came meanwhile");
+    w.pick("po-discord", { ns: [a, ask] });
+    assert.deepEqual(w.box("po-discord"), [`open #${ask} ask`, `new #${late} ask`]);
+  });
+});

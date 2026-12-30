@@ -62,17 +62,18 @@ test("2: one deadline per prompt hook across two slow repos, and nothing is lost
   writeFileSync(pidsFile, "");
   writeFileSync(slow, `import { appendFileSync } from "node:fs";\nimport { spawn } from "node:child_process";\nappendFileSync(${JSON.stringify(pidsFile)}, process.pid + "\\n");\nlet child;\nconst t = setTimeout(() => { child = spawn("git", [process.argv[2], ...process.argv.slice(4)], { stdio: "inherit" }); child.on("exit", (x) => process.exit(x ?? 1)); }, Number(process.argv[3]));\nprocess.stdin.on("error", () => { clearTimeout(t); child?.kill(); process.exit(1); });\n`);
   const q = (p) => `"${p.replaceAll("\\", "/")}"`;
-  const mk = async (wx, d) => {
+  // Names of their own: each repo draws one at random, and the same one twice looks like a note shown twice.
+  const mk = async (wx, d, name) => {
     const a = wx.agent("claude", "sess-c1", { dir: d });
-    await a.join();
+    await a.join("--as", name);
     const p = wx.agent("codex", `thread-c1-${d.length}`, { dir: wx.clone("peer-c1") });
     await p.join();
     await p.run("send", a.name, "--fyi", "--body", "a note that must not be lost");
     return a;
   };
   try {
-    const a1 = await mk(w, w.clone("c1-one"));
-    const a2 = await mk(w2, w2.clone("c1-two"));
+    const a1 = await mk(w, w.clone("c1-one"), "claude-one");
+    const a2 = await mk(w2, w2.clone("c1-two"), "claude-two");
     for (const a of [a1, a2]) {
       spawnSync("git", ["config", "remote.origin.uploadpack", `${q(process.execPath)} ${q(slow)} upload-pack 3500`], { cwd: a.dir });
       spawnSync("git", ["config", "remote.origin.receivepack", `${q(process.execPath)} ${q(slow)} receive-pack 3500`], { cwd: a.dir });

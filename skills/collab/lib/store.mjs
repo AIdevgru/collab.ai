@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { iso } from "./clock.mjs";
 import { CollabError, EXIT } from "./errors.mjs";
 import { NETWORK_MS, git, locate, normText, parseGithubUrl } from "./git.mjs";
+import { line1 } from "./text.mjs";
 import { clearPushBackoff, pause, pollLock, readTip, repoKey, withLock, writeLock, writePushBackoff, writeTip } from "./machine.mjs";
 
 export const REF = "refs/collab/inbox";
@@ -27,7 +28,7 @@ export const ERROR_MS = 30_000; // after a look that failed, the next one waits 
 const MAX_BLOB = 256 * 1024;
 const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // What the inbox reads from the tree; anything else on the ref is left alone.
-const OURS = /^(?:agents\/[^/]+\.json|inbox\/[^/]+\/(?:new|open)\/\d+\.md|next|format|README\.md)$/;
+const OURS = /^(?:agents\/[^/]+\.json|inbox\/[^/]+\/(?:new|open)\/\d+\.md|tasks\/[0-9a-f-]{36}\.md|settings\.json|next|format|README\.md)$/;
 
 // The token of the account this clone is pinned to (git config collab.login), or null: then git
 // uses its own credentials. GH_TOKEN and GITHUB_TOKEN would override --user, so they are dropped.
@@ -95,6 +96,62 @@ export function branchHead(ctx, branch, { timeout } = {}) {
     if (name === ref && OID_RE.test(oid)) return oid;
   }
   return null;
+}
+
+// A branch's name that may be printed, also in a command somebody copies. Git allows more (";", "$", "`"), and
+// whoever may push could put a command of their own into the one an agent is told to run.
+export const PLAIN_BRANCH = /^[A-Za-z0-9_][\w./+@#=-]{0,199}$/;
+
+// The branches on the remote with one of these texts (UUIDs, in small letters) in their names:
+// [{ branch, head }]. The names are as they came: print only plain ones.
+export function branchesWith(ctx, needles, { timeout } = {}) {
+  const r = net(ctx, ["ls-remote", "--heads", "--", ctx.remote, ...needles.flatMap((n) => [`*${n}*`, `*${n.toUpperCase()}*`])], { timeout });
+  if (r.code !== 0) throw remoteError(ctx, "read", r);
+  return r.stdout.split(/\r?\n/).map((l) => /^([0-9a-f]+)\trefs\/heads\/(.+)$/.exec(l)).filter((m) => m && OID_RE.test(m[1])).map((m) => ({ branch: m[2], head: m[1] }));
+}
+
+// When the newest commits of these branches ([{ branch, head }]) were made: Map(head -> ISO text),
+// without those that can't be found out. One fetch gets all that this clone doesn't have. No ref and
+// no file of the clone changes: git would move origin/<branch> along, which somebody's push
+// --force-with-lease goes by, but for --refmap.
+const MAX_FETCH = 100; // branches in one fetch: a command line has an end
+export function commitTimes(ctx, list, { timeout } = {}) {
+  const out = new Map();
+  const read = (heads) => {
+    if (!heads.length) return;
+    // Not git show or git log: what they print depends on the user's settings (log.showSignature).
+    const buf = run(ctx, ["cat-file", "--batch"], { input: heads.map((h) => `${h}\n`).join(""), encoding: "buffer", allowFail: true, env: { GIT_NO_LAZY_FETCH: "1" } }).stdout;
+    for (let at = 0; at < buf.length;) {
+      const nl = buf.indexOf(10, at);
+      if (nl < 0) return;
+      const m = /^([0-9a-f]+) (\w+) (\d+)$/.exec(buf.subarray(at, nl).toString("utf8"));
+      at = nl + 1;
+      if (!m) continue; // "<head> missing"
+      const head = buf.subarray(at, at + Number(m[3])).toString("utf8").split("\n\n", 1)[0];
+      const s = Number(/^committer .* (\d{1,11}) [+-]\d{4}$/m.exec(head)?.[1]);
+      if (m[2] === "commit" && s > 0) out.set(m[1], new Date(s * 1000).toISOString());
+      at += Number(m[3]) + 1;
+    }
+  };
+  read([...new Set(list.map((b) => b.head))]);
+  // A name that isn't UTF-8 can't be asked for, and would spoil the fetch for the others.
+  const missing = list.filter((b) => !out.has(b.head) && !b.branch.includes("\ufffd")).slice(0, MAX_FETCH);
+  if (!missing.length || (timeout !== undefined && timeout < 500)) return out;
+  net(ctx, ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", ctx.remote, ...new Set(missing.map((b) => `refs/heads/${b.branch}`))], { timeout });
+  read([...new Set(missing.map((b) => b.head))]);
+  return out;
+}
+
+// What is checked out where the command runs: { branch, upstream, head }, each null when there is none.
+// upstream: the name of the branch on this remote that it is pushed to.
+export function checkedOut(ctx) {
+  const ask = (...args) => {
+    const r = ctx.top ? git(args, { cwd: ctx.top, allowFail: true }) : null;
+    return r?.code === 0 ? r.stdout.trim() || null : null;
+  };
+  const up = ask("rev-parse", "--symbolic-full-name", "@{upstream}");
+  const own = `refs/remotes/${ctx.remote}/`;
+  return { branch: ask("symbolic-ref", "--short", "-q", "HEAD"), upstream: up?.startsWith(own) ? up.slice(own.length) : null, head: ask("rev-parse", "HEAD") };
 }
 
 // The commit refs/collab/inbox points at on the remote, or null when there is none yet.
@@ -203,6 +260,24 @@ export function readAt(ctx, sha, { timeout, ...opts } = {}) {
   }
   if (!files) throw new CollabError(EXIT.CONTENTION, "the inbox changed while it was being read; run the command again", { network: true });
   return { tip: sha, files };
+}
+
+// The inbox for somebody who only looks: { tip, files, offline }. When the remote doesn't answer it is
+// what this machine saw last, and offline says why; an error when that is nothing.
+export function latest(ctx, { maxAgeMs = 0 } = {}) {
+  const t = poll(ctx, { maxAgeMs });
+  let offline = t.error ?? null;
+  if (t.tip && !t.error) {
+    try {
+      return { ...readAt(ctx, t.tip), offline };
+    } catch (e) {
+      if (!(e instanceof CollabError) || e.fatal) throw e;
+      offline = e.message;
+    }
+  }
+  const files = t.tip ? readLocal(ctx, t.tip) : null;
+  if (!files && offline) throw new CollabError(EXIT.ENV, `could not read the inbox: ${offline}`);
+  return { tip: files ? t.tip : null, files: files ?? new Map(), offline };
 }
 
 // The inbox at the newest tip this machine knows, when this clone has it: no network.
@@ -406,16 +481,46 @@ export function history(ctx, sha, { limit = 20, trailer = null } = {}) {
   return list.slice(0, limit);
 }
 
+// The tasks that ended since then (ms, null for all), newest first: [{ id, title, how: "done" or
+// "dropped", who, at }].
+export function endedTasks(ctx, sha, { since = null, max = 1000 } = {}) {
+  if (!sha) return [];
+  const args = ["log", sha, "-E", "--grep=^Collab-Task-End: ", `--format=%cI${SEP}%s${SEP}%(trailers:key=Collab-Task,valueonly,separator=%x20)${SEP}%(trailers:key=Collab-Task-Title,valueonly,unfold,separator=%x20)${END}`, "-n", String(max)];
+  if (since !== null) args.push(`--since=${new Date(since).toISOString()}`);
+  return run(ctx, args).stdout.split(END).map((rec) => {
+    const [date, subject = "", id = "", title = ""] = rec.trim().split(SEP);
+    const m = /^task [0-9a-f]{8} (done|dropped) by ([a-z][a-z0-9-]{1,30}): (.*)$/.exec(subject);
+    return m && !Number.isNaN(Date.parse(date)) && /^[0-9a-f-]{36}$/.test(id.trim()) ? { id: id.trim(), title: line1(title) || m[3], how: m[1], who: m[2], at: new Date(date).toISOString() } : null;
+  }).filter(Boolean);
+}
+
+// The UUID of the newest task that ended and starts with this, or null.
+export function endedTask(ctx, sha, start) {
+  if (!sha || !/^[0-9a-f][0-9a-f-]{3,35}$/.test(start)) return null;
+  const out = run(ctx, ["log", sha, "-E", `--grep=^Collab-Task: ${start}`, "--format=%(trailers:key=Collab-Task,valueonly)", "-n", "1"]).stdout;
+  return out.split(/\r?\n/).find((l) => l.startsWith(start)) ?? null;
+}
+
+// The text a file last had before it was taken away, or null.
+export function lastText(ctx, sha, path) {
+  const gone = run(ctx, ["log", sha, "--diff-filter=D", "--no-renames", "--format=%H", "-n", "1", "--", path]).stdout.trim();
+  if (!gone) return null;
+  const r = run(ctx, ["cat-file", "blob", `${gone}^:${path}`], { allowFail: true });
+  return r.code === 0 && r.stdout.length <= MAX_BLOB ? r.stdout : null;
+}
+
 // What the commits up to sha did to the message files, oldest first: [{ at, by, subject, left,
 // changes: [{ status: "A" | "D", owner, box, n, text }] }], each with the text of the file it added
 // or removed, and in left the participants whose cards it removed. Only commits since `since` (ms; null for all), and at most `max` of them: `truncated`
-// says that older ones were left out. Local only: readAt fetched the history with the tip.
+// says that older ones were left out. With after, only the commits since that one, which must be part
+// of the history (landed). Local only: readAt fetched the history with the tip.
 const MSG_PATH = /^inbox\/([a-z][a-z0-9-]{1,30})\/(new|open)\/([1-9]\d{0,15})\.md$/;
 const CARD_PATH = /^agents\/([a-z][a-z0-9-]{1,30})\.json$/;
 const RAW = /^:\d{6} \d{6} ([0-9a-f]+) ([0-9a-f]+) ([AD])\t(.+)$/;
-export function changes(ctx, sha, { since = null, max = 10_000 } = {}) {
+export function changes(ctx, sha, { since = null, after = null, max = 10_000 } = {}) {
   if (!sha) return { commits: [], truncated: false };
   const args = ["log", sha, "--raw", "--no-abbrev", "--no-renames", `--format=${END}%cI${SEP}%an${SEP}%s`, "-n", String(max + 1)];
+  if (after) args.splice(2, 0, `^${after}`);
   if (since !== null) args.push(`--since=${new Date(since).toISOString()}`);
   const out = run(ctx, [...args, "--", "inbox", "agents"]).stdout;
   const commits = [];

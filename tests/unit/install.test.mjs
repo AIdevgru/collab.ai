@@ -308,6 +308,20 @@ describe("install", () => {
       assert.ok(existsSync(path.join(SKILL, "SKILL.md")));
     }));
 
+  test("--copy brings the chat bots, which find the copied core; linking again takes that copy out", () =>
+    withHome((home) => {
+      install({ home, copy: true });
+      const bots = path.join(home, ".collab", "bots");
+      const r = spawnSync(process.execPath, [path.join(home, ".collab", "bin", "collab.mjs"), "bot"], { cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home, COLLAB_HOME: path.join(home, ".collab") }, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /Slack: not set up/);
+      install({ home });
+      assert.equal(existsSync(bots), false);
+      install({ home, copy: true });
+      uninstall({ home });
+      assert.equal(existsSync(bots), false);
+    }));
+
   test("--dry-run changes nothing", () =>
     withHome((home) => {
       const r = install({ home, dryRun: true });
@@ -373,6 +387,20 @@ describe("uninstall", () => {
       const r = uninstall({ home });
       assert.ok(existsSync(path.join(d.claude, "user.txt")));
       assert.ok(r.notes.some((n) => n.includes("not a link we made")));
+    }));
+
+  test("stops the chat bots, and says that their tokens are still there", () =>
+    withHome((home) => {
+      install({ home });
+      const dir = path.join(home, ".collab", "chat", "slack");
+      mkdirSync(dir, { recursive: true });
+      for (const f of ["bot.json", "creds.json"]) writeFileSync(path.join(dir, f), "{}");
+      const dry = uninstall({ home, dryRun: true });
+      assert.ok(dry.actions.some((a) => /would stop the slack bot/.test(a)) && existsSync(path.join(dir, "bot.json")));
+      const r = uninstall({ home });
+      assert.equal(existsSync(path.join(dir, "bot.json")), false, "a bot ends when its claim is gone");
+      assert.ok(existsSync(path.join(dir, "creds.json")));
+      assert.ok(r.notes.some((n) => /the slack bot's tokens are still in/.test(n)));
     }));
 
   test("ignores manifest paths outside home", () =>

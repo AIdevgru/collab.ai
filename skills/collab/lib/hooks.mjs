@@ -36,6 +36,8 @@ import { ROOM, bestEffort, command, deliver, inUsersVoice, look, overdueText, po
 import { ancestor, chain, startedAt } from "./procs.mjs";
 import * as status from "./status.mjs";
 import * as store from "./store.mjs";
+import { taskReminder, waiting as waitingTasks } from "./tasks.mjs";
+import { watch } from "./taskwatch.mjs";
 import { limited, usageCheck } from "./usage.mjs";
 
 const PROMPT_MS = 12_000; // prompt hooks have 15 s; all repos together share this deadline
@@ -242,10 +244,22 @@ function check(p, { only, maxAgeMs, deadline, pollTimeout, remind, room, state =
   if (remind) {
     const line = bestEffort(() => inbox.openLine(box.filter((m) => !shown.has(m.n)), iso(), { subjects }), "");
     if (line) parts.push(`${FRAME} ${line}. To read one again: ${command(rec)} show N`);
+    const queue = bestEffort(() => queueLine(rec, st, { subjects }), "");
+    if (queue) parts.push(`${FRAME} ${queue}`);
   }
   if (!parts.length) setOpen(rec, box.filter((m) => m.box === "open").length);
   if (state) state.st = st;
   return parts.join("\n\n");
+}
+
+// What a prompt says about the task queue: the task this participant holds, and, once for each, that
+// new ones wait.
+function queueLine(rec, st, { subjects }) {
+  const ids = waitingTasks(st).map((t) => t.id);
+  const told = new Set(rec.toldTasks ?? []);
+  const news = ids.filter((id) => !told.has(id));
+  if (news.length || told.size !== ids.length) updateRecord(rec.key, rec.name, (r) => { r.toldTasks = ids; });
+  return taskReminder(st, rec.name, { news, cmd: command(rec), subjects, now: iso() });
 }
 
 // The usage limit in a turn (usage.mjs): what a reading means, in collab's own words. Without a
@@ -554,10 +568,30 @@ export async function listen(tool, input, { host, tickMs = 1000, isAlive = alive
         else settleAll(tickPending);
         return text;
       }
+      // It may take longer than the time between two beats.
+      lookAfterTasks(parts, known, () => {
+        if (!slot.held()) return false;
+        slot.beat();
+        beatAt = Date.now();
+        return true;
+      });
       await sleep(tickMs);
     }
   } finally {
     if (!woke) bestEffort(() => slot.free());
+  }
+}
+
+// The task queue, for everybody in the repo (taskwatch.mjs). Only when there was nothing to deliver,
+// because it may take some seconds. The tasks that others hold need nothing of this agent, so its own
+// limits don't matter for them.
+function lookAfterTasks(parts, known, stay) {
+  for (const { key, rec } of parts) {
+    const k = known.get(key);
+    if (!k?.st || k.offline || k.retry || k.clone !== rec.clone || elapsed(k.tasksAt ?? 0) < TIMERS_MS || (k.failAt !== null && elapsed(k.failAt) < FAIL_MS)) continue;
+    if (!stay()) return;
+    k.tasksAt = Date.now();
+    bestEffort(() => watch(k.ctx, rec, k.st, { lockWaitMs: HOOK_LOCK_WAIT_MS, recordPushCutOff: true }));
   }
 }
 
@@ -576,6 +610,7 @@ function attend(p, known, room, pending = null, beat = null) {
   const entriesKey = entries.length ? JSON.stringify(entries) : "";
   const unsettled = entries.some((e) => e.epoch === rec.epoch && (k.tip === undefined || k.tip === e.base));
   const t = store.poll(k.ctx, { maxAgeMs: unsettled || elapsed(k.moved) < QUIET_MS ? FAST_POLL_MS : SLOW_POLL_MS, timeout: 20_000 });
+  k.offline = !t.tip || Boolean(t.error);
   if (!t.tip) return "";
   const tipChanged = t.tip !== k.tip;
   if (tipChanged) {

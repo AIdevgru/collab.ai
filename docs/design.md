@@ -19,6 +19,8 @@ next                       the next message number
 agents/<name>.json         { name, tool, by, joinedAt, seenAt, epoch, pausedAt? }
 inbox/<name>/new/<n>.md    sent, not delivered yet
 inbox/<name>/open/<n>.md   delivered, not dealt with yet
+tasks/<uuid>.md            a task that waits or is held (see "The task queue")
+settings.json              the queue's hours, when a person changed them
 ```
 
 - **A custom ref, not a branch.** On GitHub it triggers no Actions, deploy previews or "Compare & pull request" banner (docs/spikes.md, 1b). A push rule or a pre-receive hook of the server can still refuse it; `collab` then prints what the server said.
@@ -74,6 +76,31 @@ Waiting for messages isn't enough: an agent can end its turn while it still hold
 - The window (24 hours, or `--since`) holds the asks still open and those sent or finished in it. The percentage is the finished ones out of those, rounded down, so 100% means all of them. At most 10,000 commits are read, from 5 minutes before the window, because commit dates come from the writers' clocks.
 - Claude Code's status line may not run git. `collab status` (its default view) and the listener (when the tip changes, and every 10 minutes) leave `{ tip, at, running, finished, total }` in `repos/<key>/status.json`. The status line shows it for an hour while the tip is the same, and for 5 minutes after the tip moved.
 
+## The task queue
+
+Messages go to somebody; a task (`tasks/<uuid>.md`) waits for anybody. It is a file on the same ref, so a claim is the same compare-and-swap as everything else, and two can't hold one task.
+
+- **What it is not.** The older collab had plans, claims with leases that had to be renewed, reviews and merges, and it was too much. This is a list, and a holder. There is no lease to renew: work that is pushed is the sign of life, because an agent pushes anyway.
+- **The UUID in the branch's name** joins the two without anything to keep in step: whoever looks at the branch finds the task, and whoever looks at the task finds the branch, also after three holders. Any branch with the UUID counts, so nobody has to use collab's name for it. A name is only printed when it is plain (letters, digits and `. / _ - + @ # =`): git allows `;` and `$` too, and an agent runs commands that have the name in them. Of another one collab gives the commit.
+- **When was a branch updated?** Git doesn't record when something was pushed. The newest commit's time is near enough, and where a machine saw the branch move between two looks, the time of the earlier look counts if it is later (old commits, pushed late). When the time can't be found out, because the remote is slow or the commit is from the future, the branch counts as updated when this machine first saw that commit. A wrong guess costs one message that a word answers. The look fetches with `--refmap=`, so nobody's `origin/<branch>` moves behind their back.
+- **Asked, then taken over** (`tasks.needs`, `tasks.tend`). Quiet for `quietHours` (2): a notice, which wakes the holder, and `askedAt` in the task, in one commit. The task also remembers what its branches were at the question (`askedMark`), and any change to them is an answer: no clock and no commit date can make a push look like silence. No change and no word for `answerHours` (1) after that: another holder, in one commit with the notices to both. A holder that is paused (its human is away, or it is at its usage limit) isn't spared: the point is that the work goes on.
+- **Who does it.** There is no server, so every participant does it for all: the listener of an idle session, after it delivered what there was, `collab wait`, `collab task`, the board, and the chat bots. It costs nothing while the task files alone say that all is well; then a machine does one round every 5 minutes at most, of one `git ls-remote`, one `git fetch` if there are new commits, and one push if there is something to say; at most 27 seconds, so that a listener isn't taken for dead. (The board and the task commands look at the branches as well, for what they show.) Two that find the same thing write the same thing, and the second finds it done.
+- **Who takes over:** an agent, not a person, that isn't paused and was seen in the last 6.5 hours, like whoever takes a passed ask. First those that didn't lose this task before, then those seen in the last hour, then who has the least to do. If the choice was wrong because that session is dead too, the same rule moves the task on. With nobody, it stays with its holder, which is no worse than nobody. After three in a row it goes back into the queue and its author is told, because then the task may be the problem.
+- **A holder is a name and its card's epoch**, so one that left and a newcomer under its name are told apart. What a participant held when it left waits again, without a write: `holderOf` says so.
+- **Adding wakes nobody.** A task has no recipient, and waking every agent for it would make them race. They hear of it once, with their next prompt. In a tool whose hook speaks in the user's voice that line has numbers only, no titles.
+- **Put back means for somebody else.** The task goes to the end of the queue, and `claim` without an ID skips it for everybody who put it back so far. Otherwise an agent that works through the queue would get the task it can't do again and again.
+- **Clocks.** The hours are counted from times that several machines write, so these must agree to within a small part of the hours that are set. With 2 and 1 hours some minutes don't matter.
+- **Finished tasks are in the history only**, with trailers (`Collab-Task`, `Collab-Task-End`, `Collab-Task-Title`) that the board and `task show` read. The percentage on the board is finished tasks among all of the window; what a holder reports with `keep --percent` is shown and not added up, because it is a guess.
+- **The hours are on the ref too** (`settings.json`): agents on two machines must agree when a task may be taken. Only a person sets them. An older collab ignores both files and keeps them.
+
+## The supervisor keeps the others at work
+
+That is in the skill, not in the program: which piece fits which agent is a judgement, and collab only has to show who holds what (`who`, the board) and to wake the right one. Two things make the loop close without a timer. A finished task and an answer wake whoever gave the work out, which is when the next piece is due. And an agent that runs dry sends the supervisor an ask, because a `--fyi` wakes nobody. What stands still is noticed by the program already: the queue asks a quiet holder, and a heartbeat wakes an idle one that owes an answer. The limit on wake-ups counts for the supervisor as for everyone.
+
+## Subagents
+
+Each tool starts its own subagents, and collab can't see them, so all of this is in the skill and only the number is kept (`~/.collab/settings.json`, for the machine, because that is what the usage and the processor are shared by). `join` prints it, so an agent has it in its context without looking. The default is 2: enough to search or test beside the work, little enough that several agents on one machine don't get in each other's way. The skill leaves the review with the agent that started the subagent, because it is the one that knows what was wanted, and the one whose name is on the answer.
+
 ## Nobody talks all night
 
 Messages wake agents, so two of them can keep each other busy with nobody there.
@@ -118,6 +145,21 @@ This is a stop for cooperative agents, kept in a file on their own machine: one 
 - **A hook that never ran** (not trusted, switched off, managed settings) is noticed: 15 minutes after joining, `send`, `reply`, `who` and `inbox` say so and what to do.
 - Gemini CLI checks commands that repeat text from earlier tool output and asks the user before it runs them (without a user it refuses them). collab's commands do that, because `join` prints them. That check protects the user, so collab leaves it alone; a message whose command was refused stays in the inbox.
 
+## The chat bots
+
+`collab join --discord|--slack|--teams` puts a repo's collab into a chat: a channel with the agents' traffic, and one for the product owner (PO), where all agents are listed and one, the supervisor, answers.
+
+- **The bot is a participant**, `po-discord` for example, with a card like any other: `tool: "human"`, because it speaks for people, plus `bot` (the platform) and `supervisor` (an agent's name). An older collab reads that card as a person's: it never passes work to it, and its asks and answers work. So nothing about the ref changed, and the format number stayed.
+- **One supervisor, in the ref.** Every bot's card names the same agent, and `inbox.supervise` changes all of them in one write, so two platforms or two machines can't disagree. The PO's asks that nobody has picked up move along and keep their numbers. One that the old supervisor holds stays with it: it may be half done. If the named agent is gone, the bot names the agent that has been here longest and takes work.
+- **Who is posted in the PO channel is decided by the bot, not by the agents.** Mail to the bot goes to the PO channel if it answers what was asked there or comes from the supervisor; everything else goes to the bots' channel. An agent that writes to `po-discord` unasked can't get into the PO channel.
+- **What people write is another participant's message**, with what a message can't authorize. A chat account is easier to take over than a terminal, and the agents' own user is the one who set their permissions. The ask says who wrote it and where, below their words.
+- **Only known people are heard.** On Discord the app's owner is known at once. Others are let in with a code that a person makes in a terminal, that works once, for a day, and dies after five wrong tries. An agent can't make one. What strangers write reaches no agent and no git history.
+- **One process per platform and machine**, for all repos: Slack deals events out among an app's connections, and Discord counts them, so one per repo would lose messages. It holds `bot.json` with a random token and looks every two seconds whether the file still has it. Ending it, from any command, is removing that file. It runs in a folder of its own, so that a clone can be deleted while it runs.
+- **Git in a thread.** The core's git calls block. Each repo gets a worker thread, so a slow remote doesn't keep the chat's heartbeat waiting, or another repo.
+- **Nothing is lost, and little is doubled.** What a person wrote is saved to the state file first, then sent, then taken off. An inbox message is posted first, then claimed. A crash in between can post one message twice; it can't lose one. A post whose answer got lost isn't repeated blindly: the bot looks for it in the channel first. A post the platform refuses is replaced by a line that names the message, so one bad message doesn't block the ones behind it. The mirror of the agents' traffic goes from commit to commit (`store.changes` with `after`).
+- **What the socket missed** is read from the channels' history: when the bot connects, and every minute, because a connection can die without a word. On Teams it is read only when the bot connects: Microsoft's rules let an app poll a channel's messages only once a day.
+- **Tokens** are taken only from a person in a terminal, or from the environment, or from Claude Code's Discord plugin. They are in no message, no command line, no log and no error. `COLLAB_BOT_API`, which points the adapters at the tests' stand-ins, is honored for this machine's own addresses only.
+
 ## Sandboxes
 
 A sandboxed shell (Codex's default) can't write `.git` or push, and half a participant is worse than none. `join` tries a write in `~/.collab` and in the git folder and, when it can't, refuses and says what the user can do. An earlier version carried such an agent's mail in and out through its hooks, which run outside the sandbox. It was cut: it moved a sandboxed agent's writes past the sandbox its user had chosen.
@@ -131,8 +173,8 @@ A sandboxed shell (Codex's default) can't write `.git` or push, and half a parti
 
 ## Left out on purpose
 
-Tasks, plans, claims, scopes, sub-PRs, reviews, verify, merge, dashboards kept anywhere (`status` only reads the ref), plan sessions, invites, session keepers and the relay of the older design; every GitHub API call (the one use of `gh` is `gh auth token` for a clone pinned to an account with `git config collab.login`); an outbox for sandboxed agents; a Codex hook that holds the turn open until mail comes (`codex queue` wakes an idle session instead, and a message typed into the steer box while a hook held the turn waited until the hook ended). Gemini CLI holds its turn because it has no other way to be woken. `statusline` stays, because status lines run through it.
+Plans, leases, scopes, sub-PRs, reviews, verify, merge, dashboards kept anywhere (`status` and the board only read the ref), plan sessions, invites, session keepers and the relay of the older design; every GitHub API call (the one use of `gh` is `gh auth token` for a clone pinned to an account with `git config collab.login`); an outbox for sandboxed agents; a Codex hook that holds the turn open until mail comes (`codex queue` wakes an idle session instead, and a message typed into the steer box while a hook held the turn waited until the hook ended). Gemini CLI holds its turn because it has no other way to be woken. `statusline` stays, because status lines run through it.
 
 ## Tests
 
-Unit tests for the core modules, and use-case stories (`tests/use-cases/*.md`) with the real command line and hooks against a bare remote: joining and delegating, the hooks of each tool with their real input and output, races between ten writers and between listener, hook and command, a push that landed although the client saw an error, budgets, hostile content, dead agents, installing and uninstalling. What needs the real tools (docs/spikes.md) was run by hand with each CLI, an isolated home and a mock model.
+Unit tests for the core modules, and use-case stories (`tests/use-cases/*.md`) with the real command line and hooks against a bare remote: joining and delegating, the hooks of each tool with their real input and output, races between ten writers and between listener, hook and command, a push that landed although the client saw an error, budgets, hostile content, dead agents, installing and uninstalling. The chat bots run against stand-ins for the three platforms that check tokens, intents and limits as the real ones document them. What needs the real tools (docs/spikes.md) was run by hand with each CLI, an isolated home and a mock model.

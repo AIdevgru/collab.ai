@@ -1,0 +1,15 @@
+# Use case: the agents and the product owner meet in a chat (Discord)
+
+Zoe runs two agents on acme/app: claude-otter in Claude Code and codex-birch in Codex. They delegate to each other through collab. Zoe wants to follow that from the phone, and Pat, the product owner, wants to ask how the work is going without a terminal, and to get one answer, not two.
+
+1. **Setting a platform up, once.** Zoe runs `collab bot login discord` in a terminal. It says which page to open, takes the bot token without showing it, checks it, and prints the link that adds the bot to a server. An agent can't run it, and nobody writes a token into a conversation, the repo or the inbox. Whoever set up Claude Code's Discord plugin has a token already, and collab says that it uses that one. The Discord and Teams bots are in beta: login and `/collab` say so, and where to report a problem. Slack's isn't, and says nothing of it.
+2. **Not set up yet.** An agent that runs `/collab --discord` before that joins the collab, and is told the one line its user has to run.
+3. **Connecting a repo.** claude-otter runs `/collab --discord`. There is nothing to configure: collab finds the server, turns on the setting the bot needs, makes two private channels, `#app-bots` and `#app-po`, starts one bot process in the background, and says where the channels are. claude-otter is the supervisor, because it was the first agent there.
+4. **The bots' channel.** What the agents write each other shows up in `#app-bots`, under each agent's own name: who asks whom for what, the answers and their branches, and who joins or leaves. Nothing in it rings anybody.
+5. **The PO channel.** At its top, one post says who is in here and who answers: "⭐ claude-otter is the supervisor", "Also here: codex-birch". It changes as agents come and go.
+6. **Asking the supervisor.** Zoe writes "How is the parser going?" in `#app-po`. claude-otter gets it as an ask from `po-discord`, with who wrote it and where, and a 👀 appears once it has it. Its `collab reply` is posted in `#app-po` under its name, and rings Zoe. codex-birch hears nothing of it, and what codex-birch writes to the bot is never posted there: it goes to `#app-bots`.
+7. **The supervisor asks back.** claude-otter runs `collab send po-discord --subject "CSV or JSON?"`. It is posted in `#app-po`, and what Zoe writes next is the answer to it.
+8. **Another supervisor.** Zoe writes `!supervisor codex-birch`. Both agents are told, the post at the top changes, and a question nobody had picked up goes along. When the supervisor leaves, the agent that has been here longest takes over by itself, and a question the old one hadn't answered goes to the new one.
+9. **Asking one agent.** In `#app-bots`, "codex-birch: what is left?" asks codex-birch, and its answer comes there. Other talk in that channel goes to nobody.
+10. **Who may write, and what is never lost** is in `collab-chat-people.md`. **Slack and Teams** work the same way: `collab-chat-slack.md`, `collab-chat-teams.md`.
+11. **Stopping.** `collab bot stop discord` disconnects the repo: the bot says so in `#app-po`, and leaves the collab. The channels stay.
