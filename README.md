@@ -31,6 +31,20 @@ What each tool needs after that, once:
 | Gemini CLI | Restart it (`gemini --resume`). It asks you before commands that repeat text from earlier output, and collab's commands do. Approve them as they come. |
 | opencode | Restart it (`opencode --continue`). |
 
+## Update
+
+In the folder where you ran the install:
+
+```sh
+git -C collab.ai pull
+node collab.ai/scripts/install.mjs
+```
+
+- Add the options you installed with (`--copy`, `--no-hooks`). If the installer says that a tool needs something, such as a restart, do that.
+- Open sessions run the new version from their next turn on. Type `/collab` in them again, so that the agent also reads the new instructions.
+- A chat bot that is running stays on the old version. `/collab --slack` (or `--discord`, `--teams`) in a repo it serves starts the new one; the channels stay the same.
+- `node "$HOME/.collab/bin/collab.mjs" --version` prints the version you have.
+
 ## Use it
 
 In a clone of the repo, type `/collab` in Claude Code, Gemini CLI or opencode, and `$collab` in Codex. `/collab as backend` picks the name.

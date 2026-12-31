@@ -8,3 +8,8 @@ export function now() {
 export function iso(d = now()) {
   return (d instanceof Date ? d : new Date(d)).toISOString();
 }
+
+export const HOUR_MS = 3_600_000;
+
+// The milliseconds of an ISO date string, NaN when it isn't one.
+export const ms = (d) => Date.parse(d);

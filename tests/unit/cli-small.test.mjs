@@ -7,11 +7,20 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BIN, HOME, world } from "../helpers/world.mjs";
 import { duration, list, parseArgs } from "../../skills/collab/lib/args.mjs";
+import { HOUR_MS, iso, ms } from "../../skills/collab/lib/clock.mjs";
 import { normText, parseGithubUrl } from "../../skills/collab/lib/git.mjs";
 import { bindSession, saveRecord, writeTip } from "../../skills/collab/lib/machine.mjs";
 import { main as statusline, segment } from "../../skills/collab/lib/statusline.mjs";
 
 const collab = (args, o = {}) => spawnSync(process.execPath, [BIN, ...args], { encoding: "utf8", cwd: HOME, env: process.env, ...o });
+
+describe("time", () => {
+  test("a date string to milliseconds and back; anything else is no number", () => {
+    assert.equal(ms("2026-12-30T12:00:00.000Z") - ms("2026-12-30T11:00:00Z"), HOUR_MS);
+    assert.equal(iso(ms("2026-12-30T12:00:00.000Z")), "2026-12-30T12:00:00.000Z");
+    for (const d of [undefined, null, "", "soon"]) assert.ok(Number.isNaN(ms(d)), String(d));
+  });
+});
 
 describe("arguments", () => {
   test("a command, positions and flags, in any order", () => {
