@@ -1,0 +1,5 @@
+# Files graphify leaves out of the knowledge graph (gitignore syntax). Their keys became nodes without a
+# link to any code: 40 of 817 in the first graph, two communities of their own.
+/.github/
+/package.json
+/scripts/test-times.json

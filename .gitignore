@@ -1,3 +1,4 @@
 node_modules/
 .collab/
 *.log
+graphify-out/

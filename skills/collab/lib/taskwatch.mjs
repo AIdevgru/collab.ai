@@ -14,7 +14,7 @@
 // the branches were (mark), and any change is an answer.
 
 import { createHash } from "node:crypto";
-import { iso } from "./clock.mjs";
+import { HOUR_MS, iso, ms } from "./clock.mjs";
 import { readTaskHeads, taskLock, withLock, writeTaskHeads } from "./machine.mjs";
 import { branchOf, holderOf, needs, stamp, tend } from "./tasks.mjs";
 import * as store from "./store.mjs";
@@ -27,8 +27,6 @@ const WRITE_MS = 15_000;
 const MAX_BRANCHES = 500; // for one task, those that are remembered
 const MAX_NEW = 50; // for one task, those whose commits are fetched in one look
 const FORGET_MS = 30 * 24 * 3_600_000;
-const HOUR = 3_600_000;
-const ms = (d) => Date.parse(d);
 const last = (...dates) => dates.filter(Boolean).reduce((a, b) => (a && ms(a) >= ms(b) ? a : b), null);
 export const printable = (branch) => (branch && store.PLAIN_BRANCH.test(branch) ? branch : null);
 const markOf = (list) => createHash("sha256").update(list.map((b) => `${b.branch} ${b.head}`).sort().join("\n")).digest("hex").slice(0, 12);
@@ -93,7 +91,7 @@ export function watch(ctx, { name, epoch }, st, { lookMs = LOOK_MS, writeMs = WR
   const now = iso();
   const list = suspects(st, now);
   if (!list.length) return null;
-  const every = Math.min(EVERY_MS, (Math.min(st.times.quietHours, st.times.answerHours) * HOUR) / 4);
+  const every = Math.min(EVERY_MS, (Math.min(st.times.quietHours, st.times.answerHours) * HOUR_MS) / 4);
   return withLock(taskLock(ctx.key), () => {
     // Only a round counts here, not every look: an open board looks all the time.
     const was = readTaskHeads(ctx.key);

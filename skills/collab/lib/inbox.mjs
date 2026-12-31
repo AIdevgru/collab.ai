@@ -17,6 +17,7 @@
 // Anyone who can push can write these files, so whatever doesn't look like ours is skipped, and
 // nothing of it is printed without clean().
 
+import { ms } from "./clock.mjs";
 import { EXIT, fail } from "./errors.mjs";
 import { normText } from "./git.mjs";
 import { NAME_RE } from "./machine.mjs";
@@ -157,8 +158,6 @@ export function supervisorOf(st) {
 
 // ---------------------------------------------------------------------------
 // Writing
-
-const ms = (d) => Date.parse(d);
 
 // Collects the changes of one operation on one state.
 export class Draft {

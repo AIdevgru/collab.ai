@@ -13,3 +13,4 @@ Zach uses Claude Code, Codex, Gemini CLI and opencode and wants `/collab` in all
 9. `collab hooks` shows where each tool stands; `collab hooks uninstall` takes the hooks out.
 10. `node scripts/install.mjs --uninstall` takes out exactly what was put in. Zach's own hooks, settings and commands are as they were, byte for byte if nobody changed the files meanwhile.
 11. The skill tells an agent only commands that exist.
+12. A new version is out. Zach pulls the clone and runs the installer again, as the README says under "Update". `collab --version` prints the new version, and their own settings are untouched. On a machine where they installed with `--copy`, the pull alone changes nothing: the installer, with `--copy` again, brings the new files.

@@ -1,7 +1,7 @@
 // Use case: tests/use-cases/collab-install.md
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -29,11 +29,12 @@ const env = () => {
   delete e.COLLAB_HOME;
   return e;
 };
-const install = (home, ...args) => {
-  const r = spawnSync(process.execPath, [INSTALL, "--home", home, ...args], { encoding: "utf8", env: env() });
+const installFrom = (script, home, ...args) => {
+  const r = spawnSync(process.execPath, [script, "--home", home, ...args], { encoding: "utf8", env: env() });
   assert.equal(r.status, 0, r.stderr + r.stdout);
   return r.stdout;
 };
+const install = (home, ...args) => installFrom(INSTALL, home, ...args);
 
 // Everything below a folder: path -> text (links by what they point at).
 function tree(dir, base = dir, out = {}) {
@@ -149,4 +150,38 @@ test("11: the skill names only commands that exist", () => {
   const meta = /^---\nname: collab\ndescription: "(.+)"\n---\n/.exec(skill.replace(/\r\n/g, "\n"));
   assert.ok(meta, "front matter");
   assert.ok(meta[1].length <= 1024, `the description has ${meta[1].length} characters`);
+});
+
+test("12: the README's two commands update a linked and a copied install", () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const readme = readFileSync(path.join(root, "README.md"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(readme, /\n## Update\n[^#]+\ngit -C collab\.ai pull\nnode collab\.ai\/scripts\/install\.mjs\n/);
+
+  const clone = path.join(HOME, "clone");
+  for (const p of ["package.json", "scripts", "skills", "bots"]) cpSync(path.join(root, p), path.join(clone, p), { recursive: true });
+  const script = path.join(clone, "scripts", "install.mjs");
+  // What a pull changes in the clone.
+  const pull = (version) => {
+    for (const p of ["package.json", "skills/collab/lib/version.mjs"]) {
+      const file = path.join(clone, p);
+      writeFileSync(file, readFileSync(file, "utf8").replace(/"\d+\.\d+\.\d+"/, `"${version}"`));
+    }
+  };
+  const version = (home) => spawnSync(process.execPath, [path.join(home, ".collab", "bin", "collab.mjs"), "--version"], { encoding: "utf8", cwd: home, env: { ...env(), HOME: home, USERPROFILE: home } }).stdout.trim();
+  const recorded = (home) => JSON.parse(readFileSync(path.join(home, ".collab", "install.json"), "utf8")).version;
+  const settings = (home) => HOOK_TOOLS.map((t) => readFileSync(path.join(home, ...{ claude: [".claude", "settings.json"], codex: [".codex", "hooks.json"], gemini: [".gemini", "settings.json"], opencode: [".config", "opencode", "opencode.json"] }[t]), "utf8"));
+
+  pull("0.0.1");
+  const [linked, copied] = [newHome(), newHome()];
+  installFrom(script, linked);
+  installFrom(script, copied, "--copy");
+  const was = [settings(linked), settings(copied)];
+  assert.deepEqual([version(linked), version(copied)], ["collab 0.0.1", "collab 0.0.1"]);
+
+  pull("0.0.2");
+  assert.deepEqual([version(linked), version(copied)], ["collab 0.0.2", "collab 0.0.1"], "a copy needs the installer");
+  installFrom(script, linked);
+  installFrom(script, copied, "--copy");
+  for (const home of [linked, copied]) assert.deepEqual([version(home), recorded(home)], ["collab 0.0.2", "0.0.2"]);
+  assert.deepEqual([settings(linked), settings(copied)], was);
 });

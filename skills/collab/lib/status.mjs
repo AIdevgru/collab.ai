@@ -9,7 +9,7 @@
 // The status line may not run git, so `collab status` and the listener leave a summary of the
 // default view on this machine (machine.mjs writeSummary).
 
-import { iso } from "./clock.mjs";
+import { iso, ms } from "./clock.mjs";
 import * as inbox from "./inbox.mjs";
 import { UNANSWERED_MS, UNPICKED_MS, line1, toolName } from "./inbox.mjs";
 import { writeSummary } from "./machine.mjs";
@@ -19,7 +19,6 @@ export const WINDOW_MS = 24 * 3_600_000;
 const MAX_COMMITS = 10_000;
 const MARGIN_MS = 5 * 60_000; // commit dates come from the writers' clocks
 const LISTED = 10; // asks listed per agent and kind in --verbose
-const ms = (d) => Date.parse(d);
 export const isOpen = (a) => a.state === "waiting" || a.state === "working";
 const byNumber = (a, b) => a.n - b.n;
 

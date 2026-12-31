@@ -13,7 +13,7 @@ const { Slack, mrkdwn } = await import("../../bots/lib/slack.mjs");
 const { Teams, plain, teamsText } = await import("../../bots/lib/teams.mjs");
 const { Discord, persona } = await import("../../bots/lib/discord.mjs");
 const { startHost, runHost } = await import("../../bots/lib/host.mjs");
-const { inbox, machine } = await import("../../bots/lib/core.mjs");
+const { VERSION, inbox, machine } = await import("../../bots/lib/core.mjs");
 const { canOpen, openWindow } = await import("../../bots/lib/setup.mjs");
 const { customApps, reason, runCli, wrongAccount } = await import("../../bots/lib/login.mjs");
 const { named, near, shown, sorted } = await import("../../bots/lib/channels.mjs");
@@ -630,6 +630,25 @@ describe("a bot process of its own", () => {
     try {
       const a = lone.agent("claude", "11111111-dddd-4aaa-8aaa-000000000003", { extraEnv, io: { startHost: () => true, readyMs: 300 } });
       await assert.rejects(a.join("--discord"), /the Discord bot's process did not start, or ended at once\. Run it in a terminal to see why: node ".*skills\/collab\/bin\/collab\.mjs" bot run discord/);
+    } finally {
+      lone.cleanup();
+      rmSync(files.dir("discord"), { recursive: true, force: true });
+    }
+  });
+
+  test("join with the chat's flag replaces a bot of another version, and leaves one of its own", async () => {
+    const extraEnv = { COLLAB_BOT_API: fake.url, DISCORD_BOT_TOKEN: fake.discord.token };
+    const lone = world();
+    let started = 0;
+    try {
+      const a = lone.agent("claude", "11111111-dddd-4aaa-8aaa-000000000004", { extraEnv, io: { startHost: () => { started++; return true; }, readyMs: 300, hostGoneMs: 100 } });
+      const old = files.takeHost("discord", { version: "0.0.1" });
+      await assert.rejects(a.join("--discord"), /did not start/); // the stand-in for the new one does nothing
+      assert.deepEqual([started, old.held()], [1, false]);
+      const same = files.takeHost("discord", { version: VERSION });
+      assert.match(await a.join("--discord"), /Discord: connecting/);
+      assert.deepEqual([started, same.held()], [1, true]);
+      same.free();
     } finally {
       lone.cleanup();
       rmSync(files.dir("discord"), { recursive: true, force: true });

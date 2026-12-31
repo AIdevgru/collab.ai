@@ -6,6 +6,7 @@
 // A holder whose branch wasn't updated for quietHours gets a message. If it neither updates the
 // branch nor says anything within answerHours, the task goes to another participant (tend).
 
+import { HOUR_MS, ms } from "./clock.mjs";
 import { EXIT, fail } from "./errors.mjs";
 import { Draft, MAX_BODY, RECENT_MS, ago, mins, workers } from "./inbox.mjs";
 import { SETTINGS, withSetting } from "./settings.mjs";
@@ -18,8 +19,6 @@ const MAX_TEXT = 3 * MAX_BODY; // a task's text with the notes of everybody who 
 const TWIN_MS = 10 * 60_000;
 const FRESH_MS = 3_600_000; // seen this recently: more likely alive than others
 
-const ms = (d) => Date.parse(d);
-const HOUR = 3_600_000;
 export const short = (t) => t.id.slice(0, 8);
 export const hours = (n) => `${Number(n.toFixed(2))} h`;
 
@@ -52,8 +51,8 @@ export const stamp = (t) => [t.epoch, t.claimedAt, t.keptAt, t.askedAt].join(" "
 // What a held task needs now: "" nothing; "ask" its holder; "wait" for its answer; "take" it over;
 // "answered": the branch was updated since the holder was asked.
 export function needs(t, seen, now, times) {
-  if (t.askedAt && !pushed(t, seen)) return ms(now) - ms(t.askedAt) > times.answerHours * HOUR ? "take" : "wait";
-  if (ms(now) - lastSign(t, seen) > times.quietHours * HOUR) return "ask";
+  if (t.askedAt && !pushed(t, seen)) return ms(now) - ms(t.askedAt) > times.answerHours * HOUR_MS ? "take" : "wait";
+  if (ms(now) - lastSign(t, seen) > times.quietHours * HOUR_MS) return "ask";
   return t.askedAt ? "answered" : "";
 }
 

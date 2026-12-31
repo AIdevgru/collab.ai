@@ -7,9 +7,11 @@ The core is in `skills/collab/lib/`, the chat bots are in `bots/lib/`. Every mod
 | `inbox.mjs` | what the inbox means: pure functions over the ref's files, and how messages are shown | nothing |
 | `store.mjs` | reads and writes `refs/collab/inbox`: the compare-and-swap, retries, the archive | git, network |
 | `machine.mjs` | which session is which participant, budgets, locks, the tip cache | `~/.collab` |
+| `settings.mjs` | what holds for a whole collab on every machine: `settings.json` in the inbox | nothing |
 | `mail.mjs` | delivery: what the commands and the hooks both do with a participant's inbox | store, machine |
 | `cli.mjs` | the commands | everything |
 | `hooks.mjs` | what the tools' hooks run, and the listener | everything |
+| `procs.mjs` | the processes around a hook: which of them is the tool, and when it started | processes |
 | `heartbeat.mjs` | the heartbeat: when an idle agent that holds an ask is woken, and Codex's heartbeat automation | the Codex app's automations, read only |
 | `usage.mjs` | the usage limit: reading an agent's usage, telling it once, and passing its asks on (`inbox.pass`) | usage-handoff's `usage-cache.json` (read only), a usage command, `~/.collab/usage` |
 | `hookinstall.mjs` | puts the hooks into the tools' settings and takes them out | settings files |
@@ -51,6 +53,9 @@ In `bots/lib/`. `cli.mjs` loads them only for `join --discord|--slack|--teams`, 
 | `net.mjs` | requests that wait out rate limits, sockets, reconnecting | network |
 | `host.mjs` | the bot process: one per platform on a machine, for all its repos | processes |
 | `files.mjs` | tokens, who may write, rooms and their state, the log | `~/.collab/chat` |
+| `setup.mjs` | the guided setup in a window: tokens, adding the app, who may write | the terminal, processes (the window) |
+| `ways.mjs` | who does the clicking in a setup: the browser, computer use, or the person | |
+| `channels.mjs` | finding and offering the channel where people talk with the supervisor | nothing |
 | `login.mjs` | `collab bot login` | the terminal, Microsoft's Teams CLI |
 | `commands.mjs` | `join --discord`, `collab bot`, starting a stopped bot again | everything |
 
